@@ -29,7 +29,13 @@ import '../widgets/custom_scale_widget.dart';
 final initText = '1' * 1024;
 
 /// Zero-copy Surface rendering via a native TextureView platform view.
-const bool kEnableSurfaceDecode = true;
+///
+/// Off by default: the platform view never composites when it is laid out larger
+/// than the window, and the canvas fitting/pinch zoom both key off
+/// `imageModel.image`, which this path never produces. The software renderer
+/// already reaches the target frame rate with hardware decoding, so it stays the
+/// default until the zero-copy path gets a size source of its own.
+const bool kEnableSurfaceDecode = false;
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
@@ -130,20 +136,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _disableAndroidSoftKeyboard(
           isKeyboardVisible: keyboardVisibilityController.isVisible);
-      if (isAndroid && !_surfaceTried && kEnableSurfaceDecode) {
-        _surfaceTried = true;
-        // Ask for a key frame so the surface decoder gets SPS/PPS right away
-        // instead of waiting for the next natural IDR.
-        sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
-        SurfaceDecode.instance.startWatch().then((ok) {
-          if (ok) {
-            SurfaceDecode.instance.markFirstFrameShown();
-            if (mounted) setState(() {});
-          }
-        });
+      if (isAndroid && kEnableSurfaceDecode) {
+        _startSurfaceWatch();
       }
     });
     WidgetsBinding.instance.addObserver(this);
+
+    if (isAndroid && kEnableSurfaceDecode) {
+      // The surface decoder consumes every frame, so the software "first image"
+      // callback may never fire. Watch from the start instead, otherwise the
+      // connection stays on "waiting for image" with an unfitted, black canvas.
+      Future.delayed(const Duration(seconds: 1), () {
+        if (mounted) _startSurfaceWatch();
+      });
+    }
 
     inputModel.keyboardInputAllowed = true;
 
@@ -475,6 +481,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  /// Starts the zero-copy watcher once per session. Either the connection start
+  /// or the first software image may get here first; the guard allows one run.
+  void _startSurfaceWatch() {
+    if (_surfaceTried || !kEnableSurfaceDecode || !isAndroid) return;
+    _surfaceTried = true;
+    // Ask for a key frame so the surface decoder gets SPS/PPS right away
+    // instead of waiting for the next natural IDR.
+    sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
+    SurfaceDecode.instance.startWatch().then((ok) {
+      if (!mounted || !ok) return;
+      SurfaceDecode.instance.markFirstFrameShown();
+      setState(() {});
+    });
+  }
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
@@ -737,7 +758,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             // not respond to that selector, so every session teardown raised
             // `-[__NSDictionaryM longLongValue]` -> NSInvalidArgumentException
             // -> SIGABRT. Keep the surface Android-only.
-            if (isAndroid) SurfacePaint(ffiModel: gFFI.ffiModel),
+            if (isAndroid && kEnableSurfaceDecode)
+              SurfacePaint(ffiModel: gFFI.ffiModel),
             Obx(() => SurfaceDecode.instance.enabled.value
                 ? const SizedBox.shrink()
                 : ImagePaint(ffiModel: gFFI.ffiModel)),
@@ -1231,7 +1253,6 @@ class SurfacePaint extends StatelessWidget {
     final c = Provider.of<CanvasModel>(context);
     final s = c.scale;
     final adjust = c.getAdjustY();
-    final dpr = MediaQuery.of(context).devicePixelRatio;
     return Obx(() {
       // 尺寸来源优先级: 对端显示器尺寸 > 最后一帧图像 > surface 上报值 > 兜底。
       //
@@ -1269,21 +1290,17 @@ class SurfacePaint extends StatelessWidget {
         _lastLoggedSize = tag;
         debugPrint('[Surface] layout $tag (displays=${displays.length > 0 ? "${displays[0].width}x${displays[0].height}" : "-"})');
       }
-      // Positioned gives the platform view tight constraints; a bare child of
-      // the Stack gets loose ones and would be clamped to the canvas, which
-      // resized the surface to the phone width (seen as 1000x1440 for a
-      // 2560x1440 stream) and squashed the picture. Only the Transform scales
-      // it down for display; the surface keeps the stream's pixel size.
+      // Lay the platform view out at the on-screen rect, the same box the
+      // software painter fills. A platform view sized in stream pixels is
+      // larger than the window and never got composited here; keeping the box
+      // aspect equal to the stream's lets the TextureView scale the picture
+      // down without distortion.
       return Positioned(
         left: c.x,
         top: c.y + adjust,
-        width: w / dpr,
-        height: h / dpr,
-        child: Transform(
-          alignment: Alignment.topLeft,
-          transform: Matrix4.identity()..scale(s * dpr),
-          child: const AndroidView(viewType: 'rustdesk/video'),
-        ),
+        width: w * s,
+        height: h * s,
+        child: const AndroidView(viewType: 'rustdesk/video'),
       );
     });
   }

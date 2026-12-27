@@ -62,7 +62,22 @@ class SurfaceDecode {
     } catch (_) {}
   }
 
+  /// Runs the bookkeeping the software path does on its first frame (see
+  /// `ImageModel.onEvent2UIRgba`): dismiss the "waiting for image" dialog and
+  /// fit the canvas. The surface path never produces an RGBA frame, so without
+  /// this the dialog stays up and the canvas keeps its initial scale/offset,
+  /// which lays the platform view out at the wrong size.
   void markFirstFrameShown() {
-    gFFI.ffiModel.waitForFirstImage.value = false;
+    final ffi = gFFI.ffiModel;
+    if (ffi.waitForFirstImage.isFalse) return;
+    ffi.waitForImageDialogShow.value = false;
+    ffi.waitForImageTimer?.cancel();
+    ffi.waitForFirstImage.value = false;
+    ffi.cancelPendingRestoreTimer();
+    ffi.resetRestartReconnectState();
+    gFFI.dialogManager.dismissAll();
+    gFFI.canvasModel.updateViewStyle();
+    gFFI.canvasModel.updateScrollStyle();
+    gFFI.canvasModel.initializeEdgeScrollEdgeThickness();
   }
 }
