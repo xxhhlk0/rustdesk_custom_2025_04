@@ -1259,14 +1259,19 @@ class SurfacePaint extends StatelessWidget {
         _lastLoggedSize = tag;
         debugPrint('[Surface] layout $tag (displays=${displays.length > 0 ? "${displays[0].width}x${displays[0].height}" : "-"})');
       }
-      return Transform(
-        alignment: Alignment.topLeft,
-        transform: Matrix4.identity()
-          ..translate(c.x, c.y + adjust)
-          ..scale(s * dpr),
-        child: SizedBox(
-          width: w / dpr,
-          height: h / dpr,
+      // Positioned gives the platform view tight constraints; a bare child of
+      // the Stack gets loose ones and would be clamped to the canvas, which
+      // resized the surface to the phone width (seen as 1000x1440 for a
+      // 2560x1440 stream) and squashed the picture. Only the Transform scales
+      // it down for display; the surface keeps the stream's pixel size.
+      return Positioned(
+        left: c.x,
+        top: c.y + adjust,
+        width: w / dpr,
+        height: h / dpr,
+        child: Transform(
+          alignment: Alignment.topLeft,
+          transform: Matrix4.identity()..scale(s * dpr),
           child: const AndroidView(viewType: 'rustdesk/video'),
         ),
       );
