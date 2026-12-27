@@ -478,7 +478,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
+          ? KeyedSubtree(key: _bottomBarKey, child: getBottomAppBar())
           : Offstage());
 
   /// 把底部工具栏的实际高度同步给画布。
@@ -486,8 +486,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// 窗口算的: 少扣这一截时, "跟随光标"能移动到的下边界会落在工具条底下, 表现就是
   /// 鼠标模式单指移动指针时画面最下面永远看不到 (工具条隐藏时高度为 0, 不受影响)。
   void _syncBottomBarInset() {
-    final ro = _bottomBarKey.currentContext?.findRenderObject();
-    final h = ro is RenderBox && ro.hasSize ? ro.size.height : 0.0;
+    // Only the toolbar itself may count. bottomNavigationBar also hosts the
+    // connecting overlay (BlockableOverlay is a full-screen Overlay) and the
+    // gesture-help panel; measuring the whole Stack reported the window height
+    // as the inset, which collapsed the canvas to zero height and made every
+    // pointer position fall outside the remote rect (taps ignored, cursor stuck
+    // at the top) until something else re-ran updateViewStyle.
+    double h = 0;
+    if (_showBar && !_showGestureHelp && gFFI.ffiModel.pi.displays.isNotEmpty) {
+      final ro = _bottomBarKey.currentContext?.findRenderObject();
+      if (ro is RenderBox && ro.hasSize) {
+        h = ro.size.height;
+      }
+    }
     gFFI.canvasModel.setBottomBarInset(h);
   }
 
@@ -535,7 +546,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     });
                   }),
           bottomNavigationBar: Obx(() => Stack(
-                key: _bottomBarKey,
                 alignment: Alignment.bottomCenter,
                 children: [
                   gFFI.ffiModel.pi.isSet.isTrue &&
