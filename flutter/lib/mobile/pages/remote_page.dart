@@ -507,6 +507,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// 窗口算的: 少扣这一截时, "跟随光标"能移动到的下边界会落在工具条底下, 表现就是
   /// 鼠标模式单指移动指针时画面最下面永远看不到 (工具条隐藏时高度为 0, 不受影响)。
   void _syncBottomBarInset() {
+    if (!mounted) return;
     // Only the toolbar itself may count. bottomNavigationBar also hosts the
     // connecting overlay (BlockableOverlay is a full-screen Overlay) and the
     // gesture-help panel; measuring the whole Stack reported the window height
@@ -520,8 +521,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         h = ro.size.height;
       }
     }
+    final tag = '$_showBar|$_showGestureHelp|${gFFI.ffiModel.pi.displays.length}|$h';
+    if (tag != _lastInsetLog) {
+      _lastInsetLog = tag;
+      debugPrint('[CV] syncInset bar=$_showBar gesture=$_showGestureHelp '
+          'displays=${gFFI.ffiModel.pi.displays.length} h=$h '
+          'win=${MediaQuery.of(context).size} pad=${MediaQuery.of(context).padding} '
+          'insets=${MediaQuery.of(context).viewInsets}');
+    }
     gFFI.canvasModel.setBottomBarInset(h);
   }
+
+  String _lastInsetLog = '';
 
   @override
   Widget build(BuildContext context) {

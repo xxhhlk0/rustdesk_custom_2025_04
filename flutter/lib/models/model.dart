@@ -780,6 +780,8 @@ class FfiModel with ChangeNotifier {
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
     final newRect = displaysRect();
+    debugPrint(
+        '[CV] ucd newRect=$newRect old=$_rect cur=${_pi.currentDisplay} n=${_pi.displays.length}');
     if (newRect == null) {
       return;
     }
@@ -809,6 +811,8 @@ class FfiModel with ChangeNotifier {
   handleSwitchDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     final display = int.parse(evt['display']);
+    debugPrint(
+        '[CV] switchDisplay evt display=$display x=${evt['x']} y=${evt['y']} w=${evt['width']} h=${evt['height']} cur=${_pi.currentDisplay} n=${_pi.displays.length}');
 
     if (_pi.currentDisplay != kAllDisplayValue) {
       if (bind.peerGetSessionsCount(
@@ -1421,6 +1425,8 @@ class FfiModel with ChangeNotifier {
       }
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
+      debugPrint(
+          '[CV] peerInfo displays=${newDisplays.map((d) => '${d.x},${d.y},${d.width}x${d.height}').join('|')} cur=${_pi.currentDisplay} cache=$isCache');
       if (_pi.currentDisplay < _pi.displays.length) {
         // now replaced to _updateCurDisplay
         updateCurDisplay(sessionId);
@@ -1674,6 +1680,8 @@ class FfiModel with ChangeNotifier {
       }
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
+      debugPrint(
+          '[CV] syncPeerInfo displays=${newDisplays.map((d) => '${d.x},${d.y},${d.width}x${d.height}').join('|')} cur=${_pi.currentDisplay}');
 
       if (_pi.currentDisplay == kAllDisplayValue) {
         updateCurDisplay(sessionId);
@@ -1991,6 +1999,8 @@ class ImageModel with ChangeNotifier {
       {bool Function()? isCurrentSession}) async {
     if (_disposeIfStale(image, isCurrentSession)) return;
     if (_image == null && image != null) {
+      debugPrint(
+          '[CV] firstImage image=${image.width}x${image.height} rect=${parent.target?.ffiModel.rect} size=${parent.target?.canvasModel.getSize()} scale=${parent.target?.canvasModel.scale} xy=(${parent.target?.canvasModel.x},${parent.target?.canvasModel.y})');
       if (isDesktop || isWebDesktop) {
         await parent.target?.canvasModel.updateViewStyle();
         await parent.target?.canvasModel.updateScrollStyle();
@@ -2387,6 +2397,8 @@ class CanvasModel with ChangeNotifier {
     if ((v - _bottomBarInset).abs() < 0.5) {
       return;
     }
+    debugPrint(
+        '[CV] inset ${_bottomBarInset.toStringAsFixed(1)} -> ${v.toStringAsFixed(1)} size=$_size scale=$_scale xy=($_x,$_y)');
     _bottomBarInset = v;
     updateSize();
     updateViewStyle();
@@ -2408,6 +2420,8 @@ class CanvasModel with ChangeNotifier {
       displayWidth: displayWidth,
       displayHeight: displayHeight,
     );
+    debugPrint(
+        '[CV] uvs style=$style size=$_size rect=${parent.target?.ffiModel.rect} dw=$displayWidth dh=$displayHeight dpr=${ui.window.devicePixelRatio} inset=${_bottomBarInset.toStringAsFixed(1)} last=${_lastViewStyle.style}/${_lastViewStyle.width.toStringAsFixed(1)}x${_lastViewStyle.height.toStringAsFixed(1)}/${_lastViewStyle.displayWidth}x${_lastViewStyle.displayHeight} eq=${_lastViewStyle == viewStyle}');
     // If only the Custom scale percent changed, proceed to update even if
     // the basic ViewStyle fields are equal.
     // In Custom scale mode, the scale percent can change independently of the other
@@ -2417,6 +2431,7 @@ class CanvasModel with ChangeNotifier {
     if (_lastViewStyle == viewStyle &&
         _devicePixelRatio == ui.window.devicePixelRatio &&
         style != kRemoteViewStyleCustom) {
+      debugPrint('[CV] uvs early-return (scale=$_scale xy=($_x,$_y))');
       return;
     }
     if (_lastViewStyle.style != viewStyle.style) {
@@ -2445,6 +2460,8 @@ class CanvasModel with ChangeNotifier {
       }
     }
     _resetCanvasOffset(displayWidth, displayHeight);
+    debugPrint(
+        '[CV] uvs apply style=$style vs.scale=${viewStyle.scale} -> scale=$_scale xy=($_x,$_y) size=$_size');
     final overflow = _x < 0 || y < 0;
     if (_imageOverflow.value != overflow) {
       _imageOverflow.value = overflow;
@@ -2461,6 +2478,8 @@ class CanvasModel with ChangeNotifier {
   _resetCanvasOffset(int displayWidth, int displayHeight) {
     _x = (size.width - displayWidth * _scale) / 2;
     _y = (size.height - displayHeight * _scale) / 2;
+    debugPrint(
+        '[CV] rco dw=$displayWidth dh=$displayHeight scale=$_scale size=$_size -> xy=($_x,$_y)');
     if (isMobile) {
       _moveToCenterCursor();
     }
@@ -2727,6 +2746,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   resetOffset() {
+    debugPrint('[CV] resetOffset scale=$_scale size=$_size');
     if (isWebDesktop) {
       updateViewStyle();
     } else {
@@ -2747,6 +2767,7 @@ class CanvasModel with ChangeNotifier {
   updateScale(double v, Offset focalPoint) {
     if (parent.target?.imageModel.image == null) return;
     final s = _scale;
+    debugPrint('[CV] pinch v=$v old=$s focal=$focalPoint');
     _scale *= v;
     final maxs = parent.target?.imageModel.maxScale ?? 1;
     final mins = parent.target?.imageModel.minScale ?? 1;
@@ -2767,6 +2788,8 @@ class CanvasModel with ChangeNotifier {
 
   // For reset canvas to the last view style
   reset() {
+    debugPrint(
+        '[CV] reset last=${_lastViewStyle.style}/${_lastViewStyle.width}x${_lastViewStyle.height}/${_lastViewStyle.displayWidth}x${_lastViewStyle.displayHeight} scale=$_scale size=$_size');
     _scale = _lastViewStyle.scale;
     _devicePixelRatio = ui.window.devicePixelRatio;
     if (kIgnoreDpi && _lastViewStyle.style == kRemoteViewStyleOriginal) {
@@ -2806,6 +2829,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   void mobileFocusCanvasCursor() {
+    debugPrint('[CV] focusCursor scale=$_scale size=$_size xy=($_x,$_y)');
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileFocusCanvasCursor =
         Timer(Duration(milliseconds: 100), () async {
@@ -2822,6 +2846,8 @@ class CanvasModel with ChangeNotifier {
   }
 
   void restoreMobileOffsetAfterSoftKeyboard() {
+    debugPrint(
+        '[CV] restoreKb target=($_offsetBeforeMobileSoftKeyboard,$_scaleBeforeMobileSoftKeyboard) cur=($_x,$_y,$_scale)');
     _timerMobileRestoreCanvasOffset?.cancel();
     _timerMobileFocusCanvasCursor?.cancel();
     final targetOffset = _offsetBeforeMobileSoftKeyboard;
@@ -2865,6 +2891,8 @@ class CanvasModel with ChangeNotifier {
     } else {
       // _size.height > (imageRect.bottom - imageRect.top) * _scale, , we should not change _y
     }
+    debugPrint(
+        '[CV] mtc rect=$imageRect minX=${minX.toStringAsFixed(1)} minY=${minY.toStringAsFixed(1)} off=$offsetToCenter -> xy=($_x,$_y)');
   }
 }
 
@@ -4344,6 +4372,8 @@ class FFI {
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true) {
+      debugPrint(
+          '[CV] firstImageEvent size=${canvasModel.getSize()} rect=${ffiModel.rect} scale=${canvasModel.scale} xy=(${canvasModel.x},${canvasModel.y}) inset=${canvasModel.size}');
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
