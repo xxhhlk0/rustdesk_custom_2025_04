@@ -2167,11 +2167,12 @@ class ViewStyle {
         final s1 = width / displayWidth;
         final s2 = height / displayHeight;
         s = s1 < s2 ? s1 : s2;
-      } else if (displayWidth != 0 && displayHeight != 0 && width != 0) {
-        // 画布高度被挤成 0 时按宽度适配, 不要退化成 1:1 原尺寸。
-        s = width / displayWidth;
-      } else if (displayWidth != 0 && displayHeight != 0 && height != 0) {
-        s = height / displayHeight;
+      } else if (isMobile && displayWidth > 0 && displayHeight > 0) {
+        if (width > 0) {
+          s = width / displayWidth;
+        } else if (height > 0) {
+          s = height / displayHeight;
+        }
       }
     } else if (style == kRemoteViewStyleCustom) {
       // Custom scale is session-scoped and applied in CanvasModel.updateViewStyle()
@@ -2244,10 +2245,6 @@ class CanvasModel with ChangeNotifier {
   bool _locked = false;
   double _devicePixelRatio = 1.0;
   Size _size = Size.zero;
-  /// 底部工具栏 (Scaffold.bottomNavigationBar) 实际占用的高度, 由 remote_page 量出来
-  /// 回报。getSize() 的基准是**整个窗口**高度, 而 body 已经被工具条压缩过, 少算这一截
-  /// 会让"跟随光标"算出的最下方边界落在工具条底下: 鼠标模式下单指移动指针时画面自动
-  /// 跟随, 画面最下面永远看不到。双指手动平移不受这个下限约束, 所以那种方式正常。
   double _bottomBarInset = 0;
   // the tabbar over the image
   // double tabBarHeight = 0.0;
@@ -2339,8 +2336,11 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
+  MediaQueryData get _mediaData => MediaQueryData.fromView(
+      WidgetsBinding.instance.platformDispatcher.implicitView ?? ui.window);
+
   Size getSize() {
-    final mediaData = MediaQueryData.fromView(ui.window);
+    final mediaData = _mediaData;
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
     double w = size.width - leftToEdge - rightToEdge;
@@ -2348,13 +2348,12 @@ class CanvasModel with ChangeNotifier {
     if (isMobile) {
       // Account for horizontal safe area insets on both orientations.
       w = w - mediaData.padding.left - mediaData.padding.right;
-      // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
-      // bottom overlay (e.g. key-help tools) so the canvas is not covered.
-      h = h -
-          mediaData.viewInsets.bottom -
-          _bottomBarInset -
-          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
-              0);
+      // Scaffold lays the keyboard over the bottom bar, including its SafeArea.
+      final bar = _bottomBarInset > 0
+          ? _bottomBarInset + mediaData.padding.bottom
+          : 0.0;
+      h -= max(mediaData.viewInsets.bottom, bar);
+      h -= getAdjustY();
       // Orientation-specific handling:
       //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
       //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
@@ -2381,24 +2380,14 @@ class CanvasModel with ChangeNotifier {
   double getAdjustY() {
     final bottom =
         parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
-    return max(bottom - MediaQueryData.fromView(ui.window).padding.top, 0);
+    return max(bottom - _mediaData.padding.top, 0);
   }
 
   updateSize() => _size = getSize();
 
-  /// 更新底部工具栏占用的高度 (remote_page 每帧结束后量一次)。
-  /// 变化时重算尺寸与视图样式, 让"跟随光标"的下边界立刻按新的可见高度生效。
-  void setBottomBarInset(double v) {
-    // 量错时 (比如量到整窗高) 当作 0: inset 绝不能把画布高度压成 0,
-    // 否则 adaptive 缩放会退化, 画面按 1:1 画且指针全部落到 rect 外。
-    final winH = MediaQueryData.fromView(ui.window).size.height;
-    if (!v.isFinite || v < 0 || v > winH / 2) {
-      v = 0;
-    }
-    if ((v - _bottomBarInset).abs() < 0.5) {
-      return;
-    }
-    _bottomBarInset = v;
+  void setBottomBarInset(double height) {
+    if (height == _bottomBarInset) return;
+    _bottomBarInset = height;
     updateSize();
     updateViewStyle();
   }
@@ -2793,6 +2782,7 @@ class CanvasModel with ChangeNotifier {
     _y = 0;
     _scale = 1.0;
     _locked = false;
+    _bottomBarInset = 0;
     _lastViewStyle = ViewStyle.defaultViewStyle();
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileRestoreCanvasOffset?.cancel();

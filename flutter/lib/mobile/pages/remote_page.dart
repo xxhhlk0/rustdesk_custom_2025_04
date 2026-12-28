@@ -75,10 +75,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
-  /// 量底部工具栏的高度: 画布尺寸要扣掉它, 否则"跟随光标"能看到的最下方会落在
-  /// 工具条底下 (鼠标模式单指移动指针时, 画面最下面看不到)。
-  /// 挂在工具栏内层的 Row 上 (直接是 RenderObjectWidget, 大小就是内容高度)。
-  final GlobalKey _bottomBarKey = GlobalKey();
   Timer? _iosKeyboardWorkaroundTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
@@ -214,13 +210,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       trySyncClipboard();
       _requestKeyFrameOnResume();
     }
-  }
-
-  @override
-  void didChangeMetrics() {
-    // 旋转 / 软键盘夹出夹入 / 分屏都会改 body 高度, 底部工具栏的高度也跟着变,
-    // 重新量一次再回报给画布。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBottomBarInset());
   }
 
   // 后台期间视频帧仍在到达, 但界面不消费, 队列很快积压。回前台时积压的旧帧
@@ -498,30 +487,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Widget _bottomWidget() {
-    // Obx 只重建底栏这一层 (首帧到达 waitForFirstImage 变 false / displays 变化),
-    // 不会走 build(), 所以在这里也排一次布局后的量高。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBottomBarInset());
-    return _showGestureHelp
-        ? getGestureHelp()
-        : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-            ? getBottomAppBar()
-            : Offstage());
-  }
-
-  /// 把底部工具栏的实际高度同步给画布。
-  /// Scaffold 的 bottomNavigationBar 会把 body 压缩到工具条之上, 但画布尺寸是用整个
-  /// 窗口算的: 少扣这一截时, "跟随光标"能移动到的下边界会落在工具条底下, 表现就是
-  /// 鼠标模式单指移动指针时画面最下面永远看不到 (工具条隐藏时高度为 0, 不受影响)。
-  void _syncBottomBarInset() {
-    if (!mounted) return;
-    double h = 0;
-    if (_showBar && !_showGestureHelp && gFFI.ffiModel.pi.displays.isNotEmpty) {
-      final ro = _bottomBarKey.currentContext?.findRenderObject();
-      if (ro is RenderBox && ro.hasSize) {
-        h = ro.size.height;
-      }
-    }
-    gFFI.canvasModel.setBottomBarInset(h);
+    final showBar = !_showGestureHelp &&
+        _showBar &&
+        gFFI.ffiModel.pi.displays.isNotEmpty;
+    final bar = showBar ? getBottomAppBar() : null;
+    final height = bar?.height ?? 0.0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) gFFI.canvasModel.setBottomBarInset(height);
+    });
+    return bar ?? (_showGestureHelp ? getGestureHelp() : const Offstage());
   }
 
   @override
@@ -635,13 +609,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget getBottomAppBar() {
+  BottomAppBar getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
     return BottomAppBar(
+      // The pending chat button otherwise expands the row to the window height.
+      height: kMinInteractiveDimension,
       elevation: 10,
       color: MyTheme.accent,
       child: Row(
-        key: _bottomBarKey,
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
