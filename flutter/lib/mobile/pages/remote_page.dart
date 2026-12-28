@@ -77,6 +77,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final _uniqueKey = UniqueKey();
   /// 量底部工具栏的高度: 画布尺寸要扣掉它, 否则"跟随光标"能看到的最下方会落在
   /// 工具条底下 (鼠标模式单指移动指针时, 画面最下面看不到)。
+  /// 挂在工具栏内层的 Row 上 (直接是 RenderObjectWidget, 大小就是内容高度)。
   final GlobalKey _bottomBarKey = GlobalKey();
   Timer? _iosKeyboardWorkaroundTimer;
 
@@ -496,11 +497,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? KeyedSubtree(key: _bottomBarKey, child: getBottomAppBar())
-          : Offstage());
+  Widget _bottomWidget() {
+    // Obx 只重建底栏这一层 (首帧到达 waitForFirstImage 变 false / displays 变化),
+    // 不会走 build(), 所以在这里也排一次布局后的量高。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBottomBarInset());
+    return _showGestureHelp
+        ? getGestureHelp()
+        : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+            ? getBottomAppBar()
+            : Offstage());
+  }
 
   /// 把底部工具栏的实际高度同步给画布。
   /// Scaffold 的 bottomNavigationBar 会把 body 压缩到工具条之上, 但画布尺寸是用整个
@@ -508,12 +514,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// 鼠标模式单指移动指针时画面最下面永远看不到 (工具条隐藏时高度为 0, 不受影响)。
   void _syncBottomBarInset() {
     if (!mounted) return;
-    // Only the toolbar itself may count. bottomNavigationBar also hosts the
-    // connecting overlay (BlockableOverlay is a full-screen Overlay) and the
-    // gesture-help panel; measuring the whole Stack reported the window height
-    // as the inset, which collapsed the canvas to zero height and made every
-    // pointer position fall outside the remote rect (taps ignored, cursor stuck
-    // at the top) until something else re-ran updateViewStyle.
     double h = 0;
     if (_showBar && !_showGestureHelp && gFFI.ffiModel.pi.displays.isNotEmpty) {
       final ro = _bottomBarKey.currentContext?.findRenderObject();
@@ -521,23 +521,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         h = ro.size.height;
       }
     }
-    final tag = '$_showBar|$_showGestureHelp|${gFFI.ffiModel.pi.displays.length}|$h';
-    if (tag != _lastInsetLog) {
-      _lastInsetLog = tag;
-      debugPrint('[CV] syncInset bar=$_showBar gesture=$_showGestureHelp '
-          'displays=${gFFI.ffiModel.pi.displays.length} h=$h '
-          'win=${MediaQuery.of(context).size} pad=${MediaQuery.of(context).padding} '
-          'insets=${MediaQuery.of(context).viewInsets}');
-    }
     gFFI.canvasModel.setBottomBarInset(h);
   }
 
-  String _lastInsetLog = '';
-
   @override
   Widget build(BuildContext context) {
-    // 底部工具栏的高度只有布局之后才知道, 每帧结束后量一次回报给画布。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBottomBarInset());
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
@@ -653,6 +641,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       elevation: 10,
       color: MyTheme.accent,
       child: Row(
+        key: _bottomBarKey,
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
