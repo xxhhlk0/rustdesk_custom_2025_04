@@ -54,6 +54,9 @@ typedef ReconnectHandle = Function(OverlayDialogManager, SessionID, bool);
 final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
+// Logical pixels the cursor must travel back across the visible center before
+// the mobile canvas follows it again.
+const _kCanvasFollowDeadZone = 12.0;
 
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
@@ -3384,13 +3387,19 @@ class CursorModel with ChangeNotifier {
     final r = getVisibleRect();
     var cx = r.center.dx;
     var cy = r.center.dy;
+    // The canvas follows the cursor once it passes the visible center, so when
+    // the canvas is already at its pan limit the cursor sits right on that
+    // line and any reverse movement scrolls the picture back at once. Require
+    // a small reverse margin before panning again, otherwise a jitter of one
+    // pixel is enough to bounce the view.
+    final followDeadZone = _kCanvasFollowDeadZone / scale;
     var tryMoveCanvasX = false;
     final displayRect = parent.target?.ffiModel.rect;
     if (dx > 0) {
       final maxCanvasCanMove = _displayOriginX +
           (displayRect?.width ?? 1280) -
           r.right.roundToDouble();
-      tryMoveCanvasX = _x + dx > cx && maxCanvasCanMove > 0;
+      tryMoveCanvasX = _x + dx > cx + followDeadZone && maxCanvasCanMove > 0;
       if (tryMoveCanvasX) {
         dx = min(dx, maxCanvasCanMove);
       } else {
@@ -3399,7 +3408,7 @@ class CursorModel with ChangeNotifier {
       }
     } else if (dx < 0) {
       final maxCanvasCanMove = _displayOriginX - r.left.roundToDouble();
-      tryMoveCanvasX = _x + dx < cx && maxCanvasCanMove < 0;
+      tryMoveCanvasX = _x + dx < cx - followDeadZone && maxCanvasCanMove < 0;
       if (tryMoveCanvasX) {
         dx = max(dx, maxCanvasCanMove);
       } else {
@@ -3412,7 +3421,7 @@ class CursorModel with ChangeNotifier {
       final mayCanvasCanMove = _displayOriginY +
           (displayRect?.height ?? 720) -
           r.bottom.roundToDouble();
-      tryMoveCanvasY = _y + dy > cy && mayCanvasCanMove > 0;
+      tryMoveCanvasY = _y + dy > cy + followDeadZone && mayCanvasCanMove > 0;
       if (tryMoveCanvasY) {
         dy = min(dy, mayCanvasCanMove);
       } else {
@@ -3421,7 +3430,7 @@ class CursorModel with ChangeNotifier {
       }
     } else if (dy < 0) {
       final mayCanvasCanMove = _displayOriginY - r.top.roundToDouble();
-      tryMoveCanvasY = _y + dy < cy && mayCanvasCanMove < 0;
+      tryMoveCanvasY = _y + dy < cy - followDeadZone && mayCanvasCanMove < 0;
       if (tryMoveCanvasY) {
         dy = max(dy, mayCanvasCanMove);
       } else {
