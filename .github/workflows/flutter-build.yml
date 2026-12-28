@@ -510,13 +510,6 @@ jobs:
           git checkout -- res/msi
           rm -r -fo ./rustdesk-msi-template
 
-      - name: Upload unsigned msi template
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-msi-template-${{ matrix.job.arch }}
-          path: ./msi-template
-
       - name: Sign rustdesk self-extracted file
         if: env.SIGN_BASE_URL != '-2'
         shell: bash
@@ -2638,15 +2631,6 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           files: |
             ${{ env.DRM_DEB }}
-
-      # No UPLOAD_ARTIFACT gate: on a PR this is the only way to get at the deb that was just built.
-      # always(), because a deb that failed the check above is the one most worth downloading.
-      - name: Upload deb
-        if: always() && env.DRM_DEB != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ env.DRM_DEB }}
-          path: ${{ env.DRM_DEB }}
 
   build-rustdesk-linux-sciter:
     runs-on: ${{ matrix.job.on }}
