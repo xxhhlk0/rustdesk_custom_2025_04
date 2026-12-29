@@ -2002,7 +2002,7 @@ class InputModel {
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
       } else if (moveCanvas) {
-        canvasModel.moveDesktopMouse(x, y);
+        canvasModel.moveDesktopMouse(x, y, dragging: buttons != 0);
       }
 
       canvasModel.updateLocalCursor(x, y);
