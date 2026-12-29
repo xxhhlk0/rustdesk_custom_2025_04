@@ -2588,6 +2588,20 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
+    if (isMobile) {
+      // A physical mouse maps the pointer across the whole remote display, so
+      // the canvas would otherwise follow every pixel of movement. Small
+      // corrections are dropped; larger ones are applied in full, which keeps
+      // the edges of the display reachable.
+      const deadZone = 12.0;
+      if (dxOffset.abs() < deadZone) {
+        dxOffset = 0;
+      }
+      if (dyOffset.abs() < deadZone) {
+        dyOffset = 0;
+      }
+    }
+
     _x += dxOffset;
     _y += dyOffset;
     if (dxOffset != 0 || dyOffset != 0) {
