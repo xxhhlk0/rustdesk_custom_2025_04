@@ -1323,6 +1323,7 @@ class InputModel {
     }
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+        if (isMobile && _moveMobileCursorByDelta(e)) return;
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
@@ -1564,6 +1565,8 @@ class InputModel {
       if (_relativeMouse.enabled.value) {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
+      } else if (isMobile && _mobileCursorPlaced) {
+        _sendMobileMouseButton(e, _kMouseEventDown);
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
@@ -1587,6 +1590,8 @@ class InputModel {
       if (_relativeMouse.enabled.value) {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
+      } else if (isMobile && _mobileCursorPlaced) {
+        _sendMobileMouseButton(e, _kMouseEventUp);
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
@@ -1611,6 +1616,7 @@ class InputModel {
     }
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+        if (isMobile && _moveMobileCursorByDelta(e)) return;
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
@@ -1643,6 +1649,54 @@ class InputModel {
       event.localPosition.dx - mediaData.padding.left,
       event.localPosition.dy - mediaData.padding.top - adjustY,
     );
+  }
+
+  bool get _mobileCursorPlaced {
+    final offset = parent.target?.cursorModel.offset;
+    return offset != null && offset.dx > -10000 && offset.dy > -10000;
+  }
+
+  /// Mobile: move the cursor by the pointer delta the way touch mouse mode
+  /// does, so the canvas only pans once the cursor crosses the visible center.
+  /// Returns false until the cursor is placed, so the caller can fall back to
+  /// the absolute mapping that puts it under the pointer first.
+  bool _moveMobileCursorByDelta(PointerEvent event) {
+    final cursorModel = parent.target?.cursorModel;
+    if (cursorModel == null || !_mobileCursorPlaced) return false;
+    if (event.delta != Offset.zero) {
+      cursorModel.updatePan(event.delta, Offset.zero, false);
+    }
+    return true;
+  }
+
+  /// Mobile mouse buttons act on the cursor where it is; repositioning it to
+  /// the pointer would undo the relative movement.
+  Future<void> _sendMobileMouseButton(PointerEvent event, String type) async {
+    final evt = _getMouseEvent(event, type);
+    final raw = evt['buttons'];
+    if (raw is! int) return;
+    MouseButtons? button;
+    switch (raw) {
+      case kPrimaryMouseButton:
+        button = MouseButtons.left;
+        break;
+      case kSecondaryMouseButton:
+        button = MouseButtons.right;
+        break;
+      case kMiddleMouseButton:
+        button = MouseButtons.wheel;
+        break;
+      case kBackMouseButton:
+        button = MouseButtons.back;
+        break;
+      case kForwardMouseButton:
+        button = MouseButtons.forward;
+        break;
+    }
+    if (button == null) return;
+    await sendMouse(
+        type == _kMouseEventDown ? kMouseEventTypeDown : kMouseEventTypeUp,
+        button);
   }
 
   static Future<Rect?> fillRemoteCoordsAndGetCurFrame(

@@ -54,9 +54,6 @@ typedef ReconnectHandle = Function(OverlayDialogManager, SessionID, bool);
 final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
-// Logical pixels an external mouse may move before the mobile canvas follows
-// it again, so a slight reverse move does not scroll the picture back at once.
-const _kCanvasFollowDeadZone = 12.0;
 
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
@@ -2589,20 +2586,6 @@ class CanvasModel with ChangeNotifier {
           label:
               '(x,y) ($x,$y), (_x,_y) ($_x,$_y), _scale $_scale, display size (${getDisplayWidth()},${getDisplayHeight()}), size $size, , $e');
       return;
-    }
-
-    if (isMobile) {
-      // An external mouse pans the canvas in proportion to the pointer, so a
-      // slight reverse move scrolls the picture back at once. Keeping a small
-      // offset in hand makes the first pixels of a reversal do nothing.
-      int holdBack(int offset) {
-        final deadZone = _kCanvasFollowDeadZone.round();
-        if (offset.abs() <= deadZone) return 0;
-        return offset - offset.sign * deadZone;
-      }
-
-      dxOffset = holdBack(dxOffset);
-      dyOffset = holdBack(dyOffset);
     }
 
     _x += dxOffset;
