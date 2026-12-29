@@ -2569,7 +2569,11 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
-    // On mobile platforms, move the canvas with the cursor.
+    if (isMobile) {
+      _moveMobileMouse(x, y);
+      return;
+    }
+
     final dw = getDisplayWidth() * _scale;
     final dh = getDisplayHeight() * _scale;
     var dxOffset = 0;
@@ -2588,23 +2592,63 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
-    if (isMobile) {
-      // A physical mouse maps the pointer across the whole remote display, so
-      // the canvas would otherwise follow every pixel of movement. Small
-      // corrections are dropped; larger ones are applied in full, which keeps
-      // the edges of the display reachable.
-      const deadZone = 12.0;
-      if (dxOffset.abs() < deadZone) {
-        dxOffset = 0;
-      }
-      if (dyOffset.abs() < deadZone) {
-        dyOffset = 0;
-      }
-    }
-
     _x += dxOffset;
     _y += dyOffset;
     if (dxOffset != 0 || dyOffset != 0) {
+      notifyListeners();
+    }
+  }
+
+  bool _mobilePanFromLeftX = true;
+  bool _mobilePanFromTopY = true;
+
+  /// Touch waits for the cursor to reach the visible center before the canvas
+  /// pans. Leaving a pan limit keeps the same half-view hold, so the canvas
+  /// does not snap back on the first pixel of the return.
+  static double _mobilePanCurve(double t) => t <= 0.5 ? 0 : (t - 0.5) * 2;
+
+  /// A physical mouse maps the pointer across the whole remote display, so the
+  /// canvas follows proportionally. The remaining half of the travel covers the
+  /// rest of the pan range, which keeps both limits exact.
+  void _moveMobileMouse(double x, double y) {
+    final dw = getDisplayWidth() * _scale;
+    final dh = getDisplayHeight() * _scale;
+    var targetX = _x;
+    var targetY = _y;
+
+    if (dw > size.width) {
+      if (_x >= -0.5) {
+        _mobilePanFromLeftX = true;
+      } else if (_x <= size.width - dw + 0.5) {
+        _mobilePanFromLeftX = false;
+      }
+      final range = dw - size.width;
+      final t = (_mobilePanFromLeftX ? x : size.width - x) / size.width;
+      final moved = _mobilePanCurve(t.clamp(0.0, 1.0).toDouble()) * range;
+      targetX = _mobilePanFromLeftX ? -moved : size.width - dw + moved;
+      if (t >= 1) {
+        _mobilePanFromLeftX = !_mobilePanFromLeftX;
+      }
+    }
+
+    if (dh > size.height) {
+      if (_y >= -0.5) {
+        _mobilePanFromTopY = true;
+      } else if (_y <= size.height - dh + 0.5) {
+        _mobilePanFromTopY = false;
+      }
+      final range = dh - size.height;
+      final t = (_mobilePanFromTopY ? y : size.height - y) / size.height;
+      final moved = _mobilePanCurve(t.clamp(0.0, 1.0).toDouble()) * range;
+      targetY = _mobilePanFromTopY ? -moved : size.height - dh + moved;
+      if (t >= 1) {
+        _mobilePanFromTopY = !_mobilePanFromTopY;
+      }
+    }
+
+    if (targetX != _x || targetY != _y) {
+      _x = targetX;
+      _y = targetY;
       notifyListeners();
     }
   }
