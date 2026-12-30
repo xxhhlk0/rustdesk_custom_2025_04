@@ -1330,6 +1330,22 @@ class InputModel {
     }
   }
 
+  void onMobileMouseExit(PointerExitEvent event) {
+    if (event.kind != ui.PointerDeviceKind.mouse ||
+        event.down ||
+        event.buttons != 0 ||
+        event.synthesized ||
+        relativeMouseMode.value ||
+        (isViewOnly && !showMyCursor)) {
+      return;
+    }
+    final bounds = Offset.zero & parent.target!.canvasModel.size;
+    final pos = _pointerPositionForRemoteCanvas(event);
+    if (bounds.contains(pos) || !bounds.contains(lastMousePos)) return;
+    // A fast hover can cross the bottom bar without landing on the last canvas row.
+    handleMouse(getMouseEventMove(), pos, edgeScroll: useEdgeScroll);
+  }
+
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
     _lastScale = 1.0;
     _stopFling = true;
@@ -1566,6 +1582,10 @@ class InputModel {
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        if (isMobile) {
+          // A pinch can move the desktop under a stationary mouse without a hover.
+          handleMouse(getMouseEventMove(), canvasPosition, moveCanvas: false);
+        }
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
       }
     }
@@ -1589,6 +1609,9 @@ class InputModel {
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        if (isMobile && lastMousePos != canvasPosition) {
+          handleMouse(getMouseEventMove(), canvasPosition, moveCanvas: false);
+        }
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
       }
     }
@@ -2002,7 +2025,17 @@ class InputModel {
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
       } else if (moveCanvas) {
+        final mobileMouse = isMobile && kind == kPointerEventKindMouse;
+        if (mobileMouse && buttons == 0 && !canvas.size.isEmpty) {
+          x = x.clamp(0.0, max(0.0, canvas.size.width - 1));
+          y = y.clamp(0.0, max(0.0, canvas.size.height - 1));
+        }
         canvasModel.moveDesktopMouse(x, y, dragging: buttons != 0);
+        if (mobileMouse) {
+          // Button events carry no coordinates, so the last hover must match the painted cursor.
+          canvas.x = canvasModel.x;
+          canvas.y = canvasModel.y;
+        }
       }
 
       canvasModel.updateLocalCursor(x, y);

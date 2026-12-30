@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' as common;
 import 'package:flutter_hbb/consts.dart';
@@ -94,6 +96,25 @@ void main() {
     expect(Offset(canvas.x, canvas.y), Offset.zero);
   });
 
+  testWidgets('a fast mouse reaches the last pixel after an off-center zoom',
+      (tester) async {
+    final ffi = mobileSession(tester);
+    final canvas = ffi.canvasModel..update(-210, -90, 1.5);
+    canvas.moveDesktopMouse(350, 750);
+    expect(Offset(canvas.x, canvas.y), const Offset(-210, -90));
+    canvas.moveDesktopMouse(360, 760);
+    final first = Offset(canvas.x, canvas.y);
+    canvas.moveDesktopMouse(350, 750);
+    canvas.moveDesktopMouse(360, 760);
+    expect(Offset(canvas.x, canvas.y), first);
+    canvas.moveDesktopMouse(399, 799);
+    expect(Offset(canvas.x, canvas.y), const Offset(-2480, -820));
+    canvas.moveDesktopMouse(200, 400);
+    expect(Offset(canvas.x, canvas.y), const Offset(-2480, -820));
+    canvas.moveDesktopMouse(0, 0);
+    expect(Offset(canvas.x, canvas.y), Offset.zero);
+  });
+
   testWidgets('closing the keyboard keeps a zoomed desktop inside the viewport',
       (tester) async {
     final ffi = mobileSession(tester);
@@ -106,32 +127,47 @@ void main() {
     canvas.updateSize();
     canvas.restoreMobileOffsetAfterSoftKeyboard();
     tester.view.resetViewInsets();
-    tester.view.resetPadding();
     await tester.pump(const Duration(milliseconds: 101));
+    expect(canvas.y + 1080 * canvas.scale, canvas.getSize().height);
+    tester.view.resetPadding();
+    canvas.updateMobileViewport();
     expect(canvas.y + 1080 * canvas.scale, canvas.getSize().height);
     expect(canvas.x, -200);
   });
 
-  testWidgets('a held button drags evenly and leaves the canvas alone',
+  testWidgets('a zoomed circular drag starts at the last visible hover point',
       (tester) async {
     final ffi = mobileSession(tester);
-    final canvas = ffi.canvasModel..update(-1000, -275, 1.25);
     final input = InputModel(WeakReference(ffi));
-    Offset drag(double x, double y) {
+    final canvas = ffi.canvasModel;
+    final origin = Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
+    Offset move(Offset p, {int buttons = 0}) {
       final event = input.processEventToPeer(
-          InputModel.getMouseEventMove()..['buttons'] = 1,
-          Offset(x + CanvasModel.leftToEdge, y + CanvasModel.topToEdge))!;
+          InputModel.getMouseEventMove()..['buttons'] = buttons, p + origin)!;
       return Offset(double.parse(event['x']), double.parse(event['y']));
     }
 
-    final start = drag(320, 550);
-    final view = Offset(canvas.x, canvas.y);
-    final right = drag(345, 550);
-    expect(Offset(canvas.x, canvas.y), view);
-    expect(right - start, const Offset(20, 0));
-    final down = drag(345, 575);
-    expect(Offset(canvas.x, canvas.y), view);
-    expect(down - start, const Offset(20, 20));
+    const center = Offset(310, 590);
+    const start = Offset(340, 590);
+    for (final zoom in [0.5, 0.9, 1.25, 1.5]) {
+      canvas.update((400 - 1920 * zoom) / 2, (800 - 1080 * zoom) / 2, zoom);
+      move(const Offset(200, 400));
+      final first = move(start);
+      final view = Offset(canvas.x, canvas.y);
+      final peerCenter = (center - view) / zoom;
+      expect((first - (start - view) / zoom).distance, lessThan(1.5));
+      input.processEventToPeer(
+          {'type': 'mousedown', 'buttons': 1}, start + origin);
+      for (var i = 1; i <= 36; i++) {
+        final point = center + Offset.fromDirection(i * pi / 18, 30);
+        final remote = move(point, buttons: 1);
+        expect(Offset(canvas.x, canvas.y), view);
+        expect((remote - peerCenter).distance, closeTo(30 / zoom, 1.5));
+      }
+      expect(move(start, buttons: 1), first);
+      input.processEventToPeer(
+          {'type': 'mouseup', 'buttons': 1}, start + origin);
+    }
   });
 
   test('only mobile adaptive view fits the remaining dimension', () {

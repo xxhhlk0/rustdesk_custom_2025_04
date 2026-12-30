@@ -2385,6 +2385,16 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
+  void updateMobileViewport() {
+    updateSize();
+    _mobilePanAnchor = null;
+    // The keyboard can shrink the viewport before the original offset is saved.
+    if (_size.isEmpty || _mediaData.viewInsets.bottom > 0) return;
+    final before = Offset(_x, _y);
+    clampToViewport();
+    if (_x != before.dx || _y != before.dy) notifyListeners();
+  }
+
   void setBottomBarInset(double height) {
     if (height == _bottomBarInset) return;
     _bottomBarInset = height;
@@ -2464,18 +2474,15 @@ class CanvasModel with ChangeNotifier {
     _y = (size.height - displayHeight * _scale) / 2;
     if (isMobile) {
       _moveToCenterCursor();
-      _mobilePanNeedsRebase = true;
+      _mobilePanAnchor = null;
     }
   }
 
-  /// Keeps a zoomed desktop inside the viewport after the keyboard, the bottom
-  /// bar or a rotation changed its size. The offset is restored from before the
-  /// keyboard, which a larger viewport would otherwise show as empty borders.
   void clampToViewport() {
-    final dw = getDisplayWidth() * _scale;
-    final dh = getDisplayHeight() * _scale;
-    if (dw > size.width) _x = _x.clamp(size.width - dw, 0.0).toDouble();
-    if (dh > size.height) _y = _y.clamp(size.height - dh, 0.0).toDouble();
+    final dx = size.width - getDisplayWidth() * _scale;
+    final dy = size.height - getDisplayHeight() * _scale;
+    _x = _x.clamp(min(0.0, dx), max(0.0, dx));
+    _y = _y.clamp(min(0.0, dy), max(0.0, dy));
   }
 
   tryUpdateScrollStyle(Duration duration, String? style) async {
@@ -2526,6 +2533,7 @@ class CanvasModel with ChangeNotifier {
     _x = x;
     _y = y;
     _scale = scale;
+    _mobilePanAnchor = null;
     notifyListeners();
   }
 
@@ -2611,80 +2619,45 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  bool _mobilePanFromLeftX = true;
-  bool _mobilePanFromTopY = true;
-  double _mobilePanShiftX = 0;
-  double _mobilePanShiftY = 0;
-  bool _mobilePanNeedsRebase = true;
+  Offset? _mobilePanAnchor;
 
-  /// Touch waits for the cursor to reach the visible center before the canvas
-  /// pans. Leaving a pan limit keeps the same half-view hold, so the canvas
-  /// does not snap back on the first pixel of the return.
-  static double _mobilePanCurve(double t) {
-    if (t <= 0.5) return 0;
-    final moved = (t - 0.5) * 2;
-    return moved * moved * moved;
-  }
-
-  /// One axis of [moveDesktopMouse] on mobile. The canvas follows the pointer
-  /// only after it has crossed half the view away from a limit, and [shift]
-  /// keeps that follow continuous when a pinch has already moved the canvas.
-  (double, double, bool) _mobileFollowAxis(double offset, double pointer,
-      double view, double content, double shift, bool fromStart, bool rebase) {
-    if (content <= view) return (offset, shift, fromStart);
+  static ({double offset, double anchor}) _mobileFollowAxis(double offset,
+      double pointer, double? anchor, double view, double content) {
     final limit = view - content;
-    final range = -limit;
-    if (offset >= -0.5) {
-      fromStart = true;
-    } else if (offset <= limit + 0.5) {
-      fromStart = false;
+    final last = view - 1;
+    if (limit >= 0) return (offset: offset, anchor: pointer);
+    if (pointer <= 0) return (offset: 0.0, anchor: 0.0);
+    if (pointer >= last) return (offset: limit, anchor: last);
+
+    // Keep the pinch or last pan as the anchor while the pointer moves freely.
+    anchor ??= pointer;
+    final current = offset.clamp(limit, 0.0).toDouble();
+    final middle = view / 2;
+    var next = current;
+    if (pointer < middle && pointer < anchor) {
+      final rate = max(-limit / middle, -current / anchor);
+      next = max(current, -pointer * rate);
+    } else if (pointer > middle && pointer > anchor) {
+      final rate =
+          max(-limit / (last - middle), (current - limit) / (last - anchor));
+      next = min(current, limit + (last - pointer) * rate);
     }
-    final t = ((fromStart ? pointer : view - pointer) / view)
-        .clamp(0.0, 1.0)
-        .toDouble();
-    final curve = fromStart
-        ? -_mobilePanCurve(t) * range
-        : limit + _mobilePanCurve(t) * range;
-    if (rebase) shift = offset - curve;
-    final next = (curve + shift).clamp(limit, 0.0).toDouble();
-    if (next <= limit + 0.5 || next >= -0.5) shift = 0;
-    return (next, shift, fromStart);
+    return (offset: next, anchor: next == current ? anchor : pointer);
   }
 
-  /// A physical mouse maps the pointer across the whole remote display, so the
-  /// canvas follows proportionally. While a button is held the canvas stays
-  /// put: panning then would move it on the wide axis only, and the shape being
-  /// dragged would come out stretched.
   void _moveMobileMouse(double x, double y, {required bool dragging}) {
     if (dragging) {
-      _mobilePanNeedsRebase = true;
+      _mobilePanAnchor = null;
       return;
     }
-    final rebase = _mobilePanNeedsRebase;
-    _mobilePanNeedsRebase = false;
-    final dw = getDisplayWidth() * _scale;
-    final dh = getDisplayHeight() * _scale;
-    var nextX = _x;
-    var nextY = _y;
-
-    if (dw > size.width) {
-      final followed = _mobileFollowAxis(
-          _x, x, size.width, dw, _mobilePanShiftX, _mobilePanFromLeftX, rebase);
-      nextX = followed.$1;
-      _mobilePanShiftX = followed.$2;
-      _mobilePanFromLeftX = followed.$3;
-    }
-    if (dh > size.height) {
-      final followed = _mobileFollowAxis(_y, y, size.height, dh,
-          _mobilePanShiftY, _mobilePanFromTopY, rebase);
-      nextY = followed.$1;
-      _mobilePanShiftY = followed.$2;
-      _mobilePanFromTopY = followed.$3;
-    }
-
-    if (nextX != _x || nextY != _y) {
-      _x = nextX;
-      _y = nextY;
+    final horizontal = _mobileFollowAxis(
+        _x, x, _mobilePanAnchor?.dx, size.width, getDisplayWidth() * _scale);
+    final vertical = _mobileFollowAxis(
+        _y, y, _mobilePanAnchor?.dy, size.height, getDisplayHeight() * _scale);
+    _mobilePanAnchor = Offset(horizontal.anchor, vertical.anchor);
+    if (horizontal.offset != _x || vertical.offset != _y) {
+      _x = horizontal.offset;
+      _y = vertical.offset;
       notifyListeners();
     }
   }
@@ -2816,7 +2789,7 @@ class CanvasModel with ChangeNotifier {
     _x += dx;
     if (isMobile) {
       isMobileCanvasChanged = true;
-      _mobilePanNeedsRebase = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2834,7 +2807,7 @@ class CanvasModel with ChangeNotifier {
     _y += dy;
     if (isMobile) {
       isMobileCanvasChanged = true;
-      _mobilePanNeedsRebase = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2857,7 +2830,7 @@ class CanvasModel with ChangeNotifier {
     _y = focalPoint.dy - adjust - (focalPoint.dy - _y - adjust) / s * _scale;
     if (isMobile) {
       isMobileCanvasChanged = true;
-      _mobilePanNeedsRebase = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2880,6 +2853,7 @@ class CanvasModel with ChangeNotifier {
     _scale = 1.0;
     _locked = false;
     _bottomBarInset = 0;
+    _mobilePanAnchor = null;
     _lastViewStyle = ViewStyle.defaultViewStyle();
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileRestoreCanvasOffset?.cancel();
@@ -2932,8 +2906,8 @@ class CanvasModel with ChangeNotifier {
       _x = targetOffset.dx;
       _y = targetOffset.dy;
       _scale = targetScale;
-      clampToViewport();
-      _mobilePanNeedsRebase = true;
+      if (_mediaData.viewInsets.bottom == 0) clampToViewport();
+      _mobilePanAnchor = null;
       _offsetBeforeMobileSoftKeyboard = null;
       _scaleBeforeMobileSoftKeyboard = null;
       notifyListeners();
