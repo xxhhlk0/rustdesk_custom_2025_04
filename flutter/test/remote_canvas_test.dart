@@ -96,6 +96,29 @@ void main() {
     expect(Offset(canvas.x, canvas.y), Offset.zero);
   });
 
+  testWidgets('the canvas reaches the edge with half a view left for the cursor',
+      (tester) async {
+    final ffi = mobileSession(tester);
+    final canvas = ffi.canvasModel..update(-1950, -500, 1.25);
+    final input = InputModel(WeakReference(ffi));
+    final origin = Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
+    void move(double x, double y, Offset view, Offset cursor) {
+      final event = input.processEventToPeer(
+          InputModel.getMouseEventMove(), origin + Offset(x, y))!;
+      expect(Offset(canvas.x, canvas.y), view);
+      expect(Offset(double.parse(event['x']), double.parse(event['y'])),
+          (cursor - view) / canvas.scale);
+    }
+
+    move(200, 400, const Offset(-1950, -500), const Offset(200, 400));
+    move(230, 430, const Offset(-1980, -530), const Offset(200, 400));
+    move(220, 420, const Offset(-1970, -520), const Offset(200, 400));
+    move(250, 450, const Offset(-2000, -550), const Offset(200, 400));
+    move(300, 500, const Offset(-2000, -550), const Offset(250, 450));
+    move(250, 450, const Offset(-2000, -550), const Offset(200, 400));
+    move(240, 440, const Offset(-1990, -540), const Offset(200, 400));
+  });
+
   testWidgets('a fast mouse reaches the last pixel after an off-center zoom',
       (tester) async {
     final ffi = mobileSession(tester);
@@ -103,10 +126,9 @@ void main() {
     canvas.moveDesktopMouse(350, 750);
     expect(Offset(canvas.x, canvas.y), const Offset(-210, -90));
     canvas.moveDesktopMouse(360, 760);
-    final first = Offset(canvas.x, canvas.y);
+    expect(Offset(canvas.x, canvas.y), const Offset(-220, -100));
     canvas.moveDesktopMouse(350, 750);
-    canvas.moveDesktopMouse(360, 760);
-    expect(Offset(canvas.x, canvas.y), first);
+    expect(Offset(canvas.x, canvas.y), const Offset(-220, -100));
     canvas.moveDesktopMouse(399, 799);
     expect(Offset(canvas.x, canvas.y), const Offset(-2480, -820));
     canvas.moveDesktopMouse(200, 400);
@@ -151,20 +173,23 @@ void main() {
     const start = Offset(340, 590);
     for (final zoom in [0.5, 0.9, 1.25, 1.5]) {
       canvas.update((400 - 1920 * zoom) / 2, (800 - 1080 * zoom) / 2, zoom);
-      move(const Offset(200, 400));
+      const middle = Offset(200, 400);
+      final peerCenter = (center - Offset(canvas.x, canvas.y)) / zoom;
+      move(middle);
       final first = move(start);
-      final view = Offset(canvas.x, canvas.y);
-      final peerCenter = (center - view) / zoom;
-      expect((first - (start - view) / zoom).distance, lessThan(1.5));
+      for (var i = 1; i <= 36; i++) {
+        final point = center + Offset.fromDirection(i * pi / 18, 30);
+        expect((move(point) - peerCenter).distance, closeTo(30 / zoom, 1.5));
+      }
+      expect((move(start) - first).distance, lessThan(1.5));
       input.processEventToPeer(
           {'type': 'mousedown', 'buttons': 1}, start + origin);
       for (var i = 1; i <= 36; i++) {
         final point = center + Offset.fromDirection(i * pi / 18, 30);
         final remote = move(point, buttons: 1);
-        expect(Offset(canvas.x, canvas.y), view);
         expect((remote - peerCenter).distance, closeTo(30 / zoom, 1.5));
       }
-      expect(move(start, buttons: 1), first);
+      expect((move(start, buttons: 1) - first).distance, lessThan(1.5));
       input.processEventToPeer(
           {'type': 'mouseup', 'buttons': 1}, start + origin);
     }

@@ -1584,7 +1584,9 @@ class InputModel {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         if (isMobile) {
           // A pinch can move the desktop under a stationary mouse without a hover.
-          handleMouse(getMouseEventMove(), canvasPosition, moveCanvas: false);
+          handleMouse(getMouseEventMove(),
+              canvasPosition + parent.target!.canvasModel.mobileMouseCorrection,
+              moveCanvas: false);
         }
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
       }
@@ -1610,7 +1612,9 @@ class InputModel {
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         if (isMobile && lastMousePos != canvasPosition) {
-          handleMouse(getMouseEventMove(), canvasPosition, moveCanvas: false);
+          handleMouse(getMouseEventMove(),
+              canvasPosition + parent.target!.canvasModel.mobileMouseCorrection,
+              moveCanvas: false);
         }
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
       }
@@ -2021,18 +2025,22 @@ class InputModel {
     x -= CanvasModel.leftToEdge;
     if (isMove) {
       final canvasModel = parent.target!.canvasModel;
+      final mobileMouse = isMobile && kind == kPointerEventKindMouse;
 
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
       } else if (moveCanvas) {
-        final mobileMouse = isMobile && kind == kPointerEventKindMouse;
         if (mobileMouse && buttons == 0 && !canvas.size.isEmpty) {
           x = x.clamp(0.0, max(0.0, canvas.size.width - 1));
           y = y.clamp(0.0, max(0.0, canvas.size.height - 1));
         }
-        canvasModel.moveDesktopMouse(x, y, dragging: buttons != 0);
+        canvasModel.moveDesktopMouse(x, y);
         if (mobileMouse) {
-          // Button events carry no coordinates, so the last hover must match the painted cursor.
+          final cursor = canvasModel.mobileMouseCursor;
+          if (cursor != null) {
+            x = cursor.dx;
+            y = cursor.dy;
+          }
           canvas.x = canvasModel.x;
           canvas.y = canvasModel.y;
         }

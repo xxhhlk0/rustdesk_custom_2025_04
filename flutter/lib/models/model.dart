@@ -2584,13 +2584,13 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  void moveDesktopMouse(double x, double y, {bool dragging = false}) {
+  void moveDesktopMouse(double x, double y) {
     if (size.width == 0 || size.height == 0) {
       return;
     }
 
     if (isMobile) {
-      _moveMobileMouse(x, y, dragging: dragging);
+      _moveMobileMouse(x, y);
       return;
     }
 
@@ -2619,42 +2619,67 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  Offset? _mobilePanAnchor;
+  ({Offset pointer, Offset cursor})? _mobilePanAnchor;
 
-  static ({double offset, double anchor}) _mobileFollowAxis(double offset,
-      double pointer, double? anchor, double view, double content) {
-    final limit = view - content;
-    final last = view - 1;
-    if (limit >= 0) return (offset: offset, anchor: pointer);
-    if (pointer <= 0) return (offset: 0.0, anchor: 0.0);
-    if (pointer >= last) return (offset: limit, anchor: last);
+  Offset? get mobileMouseCursor => _mobilePanAnchor?.cursor;
 
-    // Keep the pinch or last pan as the anchor while the pointer moves freely.
-    anchor ??= pointer;
-    final current = offset.clamp(limit, 0.0).toDouble();
-    final middle = view / 2;
-    var next = current;
-    if (pointer < middle && pointer < anchor) {
-      final rate = max(-limit / middle, -current / anchor);
-      next = max(current, -pointer * rate);
-    } else if (pointer > middle && pointer > anchor) {
-      final rate =
-          max(-limit / (last - middle), (current - limit) / (last - anchor));
-      next = min(current, limit + (last - pointer) * rate);
-    }
-    return (offset: next, anchor: next == current ? anchor : pointer);
+  Offset get mobileMouseCorrection {
+    final anchor = _mobilePanAnchor;
+    return anchor == null ? Offset.zero : anchor.cursor - anchor.pointer;
   }
 
-  void _moveMobileMouse(double x, double y, {required bool dragging}) {
-    if (dragging) {
-      _mobilePanAnchor = null;
-      return;
+  /// Touch mouse mode pans once the cursor tries to pass the middle of the
+  /// screen: the cursor stays put while the canvas follows the finger 1:1.
+  /// The mouse maps its pointer the same way, so the remote cursor still moves
+  /// by exactly the pointer delta and the canvas reaches a limit half a screen
+  /// before the pointer does.
+  static ({double offset, double cursor}) _mobileFollowAxis(double offset,
+      double pointer, double previous, double cursor, double view,
+      double content) {
+    final limit = view - content;
+    if (limit >= 0) return (offset: offset, cursor: pointer);
+    // The OS stops reporting motion at the physical edge, even if zoom left more to pan.
+    if (pointer <= 0) return (offset: 0.0, cursor: 0.0);
+    if (pointer >= view - 1) return (offset: limit, cursor: view - 1);
+
+    final delta = pointer - previous;
+    final middle = view / 2;
+    var next = offset.clamp(limit, 0.0).toDouble();
+    var moved = cursor;
+    if (delta > 0) {
+      final toCursor = min(delta, max(0.0, middle - cursor));
+      moved = cursor + toCursor;
+      var rest = delta - toCursor;
+      if (rest > 0) {
+        final pan = min(rest, next - limit);
+        next -= pan;
+        moved += rest - pan;
+      }
+    } else if (delta < 0) {
+      final toCursor = max(delta, -max(0.0, cursor - middle));
+      moved = cursor + toCursor;
+      var rest = delta - toCursor;
+      if (rest < 0) {
+        final pan = max(rest, next);
+        next -= pan;
+        moved += rest - pan;
+      }
     }
-    final horizontal = _mobileFollowAxis(
-        _x, x, _mobilePanAnchor?.dx, size.width, getDisplayWidth() * _scale);
-    final vertical = _mobileFollowAxis(
-        _y, y, _mobilePanAnchor?.dy, size.height, getDisplayHeight() * _scale);
-    _mobilePanAnchor = Offset(horizontal.anchor, vertical.anchor);
+    return (offset: next, cursor: moved);
+  }
+
+  void _moveMobileMouse(double x, double y) {
+    final pointer = Offset(x, y);
+    final previous = _mobilePanAnchor?.pointer ?? pointer;
+    final cursor = _mobilePanAnchor?.cursor ?? pointer;
+    final horizontal = _mobileFollowAxis(_x, x, previous.dx, cursor.dx,
+        size.width, getDisplayWidth() * _scale);
+    final vertical = _mobileFollowAxis(_y, y, previous.dy, cursor.dy,
+        size.height, getDisplayHeight() * _scale);
+    _mobilePanAnchor = (
+      pointer: pointer,
+      cursor: Offset(horizontal.cursor, vertical.cursor)
+    );
     if (horizontal.offset != _x || vertical.offset != _y) {
       _x = horizontal.offset;
       _y = vertical.offset;
