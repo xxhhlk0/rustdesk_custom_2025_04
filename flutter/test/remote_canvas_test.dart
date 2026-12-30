@@ -86,55 +86,39 @@ void main() {
     canvas.moveDesktopMouse(200, 400);
     expect(Offset(canvas.x, canvas.y), const Offset(-1000, -275));
     canvas.moveDesktopMouse(399, 799);
-    expect(Offset(canvas.x, canvas.y), const Offset(-2000, -550));
+    expect(Offset(canvas.x, canvas.y), const Offset(-1199, -550));
     canvas.moveDesktopMouse(200, 400);
-    expect(Offset(canvas.x, canvas.y), const Offset(-2000, -550));
+    expect(Offset(canvas.x, canvas.y), const Offset(-1199, -275));
     canvas.moveDesktopMouse(100, 250);
-    expect(canvas.x, greaterThan(-2000));
-    expect(canvas.y, greaterThan(-550));
+    expect(Offset(canvas.x, canvas.y), const Offset(-1099, -125));
     canvas.moveDesktopMouse(0, 0);
-    expect(Offset(canvas.x, canvas.y), Offset.zero);
+    expect(Offset(canvas.x, canvas.y), const Offset(-999, 0));
   });
 
-  testWidgets('the canvas reaches the edge with half a view left for the cursor',
+  testWidgets('the canvas stops at the physical edge and can be pushed again',
       (tester) async {
     final ffi = mobileSession(tester);
-    final canvas = ffi.canvasModel..update(-1950, -500, 1.25);
-    final input = InputModel(WeakReference(ffi));
-    final origin = Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
-    void move(double x, double y, Offset view, Offset cursor) {
-      final event = input.processEventToPeer(
-          InputModel.getMouseEventMove(), origin + Offset(x, y))!;
-      expect(Offset(canvas.x, canvas.y), view);
-      expect(Offset(double.parse(event['x']), double.parse(event['y'])),
-          (cursor - view) / canvas.scale);
+    final canvas = ffi.canvasModel..update(-1500, -375, 1.25);
+    void move(double x) {
+      canvas.moveDesktopMouse(x, 400);
+      expect(canvas.y, -375);
     }
 
-    move(200, 400, const Offset(-1950, -500), const Offset(200, 400));
-    move(230, 430, const Offset(-1980, -530), const Offset(200, 400));
-    move(220, 420, const Offset(-1970, -520), const Offset(200, 400));
-    move(250, 450, const Offset(-2000, -550), const Offset(200, 400));
-    move(300, 500, const Offset(-2000, -550), const Offset(250, 450));
-    move(250, 450, const Offset(-2000, -550), const Offset(200, 400));
-    move(240, 440, const Offset(-1990, -540), const Offset(200, 400));
-  });
-
-  testWidgets('a fast mouse reaches the last pixel after an off-center zoom',
-      (tester) async {
-    final ffi = mobileSession(tester);
-    final canvas = ffi.canvasModel..update(-210, -90, 1.5);
-    canvas.moveDesktopMouse(350, 750);
-    expect(Offset(canvas.x, canvas.y), const Offset(-210, -90));
-    canvas.moveDesktopMouse(360, 760);
-    expect(Offset(canvas.x, canvas.y), const Offset(-220, -100));
-    canvas.moveDesktopMouse(350, 750);
-    expect(Offset(canvas.x, canvas.y), const Offset(-220, -100));
-    canvas.moveDesktopMouse(399, 799);
-    expect(Offset(canvas.x, canvas.y), const Offset(-2480, -820));
-    canvas.moveDesktopMouse(200, 400);
-    expect(Offset(canvas.x, canvas.y), const Offset(-2480, -820));
-    canvas.moveDesktopMouse(0, 0);
-    expect(Offset(canvas.x, canvas.y), Offset.zero);
+    move(200);
+    expect(canvas.x, -1500);
+    // The canvas follows 1:1 and the cursor stays at the middle.
+    move(399);
+    expect(canvas.x, -1699);
+    // Pulling back does not undo the pan while the pointer is still outside the middle.
+    move(300);
+    expect(canvas.x, -1699);
+    move(200);
+    expect(canvas.x, -1699);
+    // A fresh push from the middle pans again, without snapping anywhere.
+    move(320);
+    expect(canvas.x, -1819);
+    move(399);
+    expect(canvas.x, -1898);
   });
 
   testWidgets('closing the keyboard keeps a zoomed desktop inside the viewport',

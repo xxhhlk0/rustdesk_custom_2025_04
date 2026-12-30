@@ -2619,7 +2619,8 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  ({Offset pointer, Offset cursor})? _mobilePanAnchor;
+  ({Offset pointer, Offset cursor, bool? rearmRightX, bool? rearmRightY})?
+      _mobilePanAnchor;
 
   Offset? get mobileMouseCursor => _mobilePanAnchor?.cursor;
 
@@ -2633,17 +2634,27 @@ class CanvasModel with ChangeNotifier {
   /// The mouse maps its pointer the same way, so the remote cursor still moves
   /// by exactly the pointer delta and the canvas reaches a limit half a screen
   /// before the pointer does.
-  static ({double offset, double cursor}) _mobileFollowAxis(double offset,
-      double pointer, double previous, double cursor, double view,
-      double content) {
+  ///
+  /// The pointer stops at the panel edge, so when pan room is left it is parked
+  /// there: pulling back to the middle and pushing again continues, instead of
+  /// snapping the canvas and cursor to the edge.
+  static ({double offset, double cursor, bool? rearmRight})
+      _mobileFollowAxis(double offset, double pointer, double previous,
+          double cursor, double view, double content, bool? rearmRight) {
     final limit = view - content;
-    if (limit >= 0) return (offset: offset, cursor: pointer);
-    // The OS stops reporting motion at the physical edge, even if zoom left more to pan.
-    if (pointer <= 0) return (offset: 0.0, cursor: 0.0);
-    if (pointer >= view - 1) return (offset: limit, cursor: view - 1);
+    final middle = view / 2;
+    if (limit >= 0) return (offset: offset, cursor: pointer, rearmRight: null);
+    if (rearmRight != null) {
+      final crossed = rearmRight ? pointer <= middle : pointer >= middle;
+      if (!crossed) {
+        return (offset: offset, cursor: cursor, rearmRight: rearmRight);
+      }
+      previous = middle;
+      cursor = middle;
+      rearmRight = null;
+    }
 
     final delta = pointer - previous;
-    final middle = view / 2;
     var next = offset.clamp(limit, 0.0).toDouble();
     var moved = cursor;
     if (delta > 0) {
@@ -2665,20 +2676,25 @@ class CanvasModel with ChangeNotifier {
         moved += rest - pan;
       }
     }
-    return (offset: next, cursor: moved);
+    if (pointer >= view - 1 && next != limit) rearmRight = true;
+    if (pointer <= 0 && next != 0) rearmRight = false;
+    return (offset: next, cursor: moved, rearmRight: rearmRight);
   }
 
   void _moveMobileMouse(double x, double y) {
     final pointer = Offset(x, y);
-    final previous = _mobilePanAnchor?.pointer ?? pointer;
-    final cursor = _mobilePanAnchor?.cursor ?? pointer;
+    final anchor = _mobilePanAnchor;
+    final previous = anchor?.pointer ?? pointer;
+    final cursor = anchor?.cursor ?? pointer;
     final horizontal = _mobileFollowAxis(_x, x, previous.dx, cursor.dx,
-        size.width, getDisplayWidth() * _scale);
+        size.width, getDisplayWidth() * _scale, anchor?.rearmRightX);
     final vertical = _mobileFollowAxis(_y, y, previous.dy, cursor.dy,
-        size.height, getDisplayHeight() * _scale);
+        size.height, getDisplayHeight() * _scale, anchor?.rearmRightY);
     _mobilePanAnchor = (
       pointer: pointer,
-      cursor: Offset(horizontal.cursor, vertical.cursor)
+      cursor: Offset(horizontal.cursor, vertical.cursor),
+      rearmRightX: horizontal.rearmRight,
+      rearmRightY: vertical.rearmRight,
     );
     if (horizontal.offset != _x || vertical.offset != _y) {
       _x = horizontal.offset;
