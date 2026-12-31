@@ -1585,7 +1585,7 @@ class InputModel {
         if (isMobile) {
           // A pinch can move the desktop under a stationary mouse without a hover.
           handleMouse(getMouseEventMove(),
-              canvasPosition + parent.target!.canvasModel.mobileMouseCorrection,
+              canvasPosition,
               moveCanvas: false);
         }
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
@@ -1613,7 +1613,7 @@ class InputModel {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         if (isMobile && lastMousePos != canvasPosition) {
           handleMouse(getMouseEventMove(),
-              canvasPosition + parent.target!.canvasModel.mobileMouseCorrection,
+              canvasPosition,
               moveCanvas: false);
         }
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);

@@ -96,70 +96,54 @@ void main() {
     return ffi;
   }
 
-  testWidgets('a zoomed view waits for the pointer before it pans',
-      (tester) async {
+  testWidgets('the mouse maps straight onto the remote cursor', (tester) async {
     final ffi = mobileSession(tester);
     final canvas = ffi.canvasModel..update(-1000, -275, 1.25);
     canvas.moveDesktopMouse(200, 400);
     expect(Offset(canvas.x, canvas.y), const Offset(-1000, -275));
-    canvas.moveDesktopMouse(399, 799);
-    expect(Offset(canvas.x, canvas.y), const Offset(-1199, -550));
-    canvas.moveDesktopMouse(200, 400);
-    expect(Offset(canvas.x, canvas.y), const Offset(-1199, -275));
-    canvas.moveDesktopMouse(100, 250);
-    expect(Offset(canvas.x, canvas.y), const Offset(-1099, -125));
-    canvas.moveDesktopMouse(0, 0);
-    expect(Offset(canvas.x, canvas.y), const Offset(-999, 0));
-  });
-
-  testWidgets('the canvas stops at the physical edge and can be pushed again',
-      (tester) async {
-    final ffi = mobileSession(tester);
-    final canvas = ffi.canvasModel..update(-1500, -375, 1.25);
-    void move(double x) {
-      canvas.moveDesktopMouse(x, 400);
-      expect(canvas.y, -375);
-    }
-
-    move(200);
-    expect(canvas.x, -1500);
-    // The canvas follows 1:1 and the cursor stays at the middle.
-    move(399);
-    expect(canvas.x, -1699);
-    // Pulling back does not undo the pan while the pointer is still outside the middle.
-    move(300);
-    expect(canvas.x, -1699);
-    move(200);
-    expect(canvas.x, -1699);
-    // A fresh push from the middle pans again, without snapping anywhere.
-    move(320);
-    expect(canvas.x, -1819);
-    move(399);
-    expect(canvas.x, -1898);
-  });
-
-  testWidgets('the edge auto mode slides the canvas to the desktop corner',
-      (tester) async {
-    final ffi = mobileSession(tester);
-    final canvas = ffi.canvasModel
-      ..setMobileMousePanMode(MobileMousePanMode.edgeAuto)
-      ..update(-1000, -275, 1.25);
-    addTearDown(() => canvas.setMobileMousePanMode(MobileMousePanMode.middle));
-
-    canvas.moveDesktopMouse(200, 400);
-    canvas.moveDesktopMouse(399, 400);
-    // The cursor walks to the screen edge first, then the edge pans by itself.
+    expect(canvas.mobileMouseCursor, const Offset(200, 400));
+    // Past the view edge the cursor is clamped there, the canvas still stays put.
+    canvas.moveDesktopMouse(399.5, 400);
+    expect(canvas.mobileMouseCursor, const Offset(399, 400));
     expect(Offset(canvas.x, canvas.y), const Offset(-1000, -275));
+    canvas.moveDesktopMouse(200, 400);
+  });
+
+  testWidgets('resting inside the edge band slides the canvas on its own',
+      (tester) async {
+    final ffi = mobileSession(tester);
+    final canvas = ffi.canvasModel..update(-1000, -275, 1.25);
+
+    // 60 px short of the edge is still outside the band.
+    canvas.moveDesktopMouse(340, 400);
+    await tester.pump(const Duration(seconds: 3));
+    expect(canvas.x, -1000);
+
+    // Inside the band the desktop keeps sliding with no further pointer moves.
+    canvas.moveDesktopMouse(370, 400);
     await tester.pump(const Duration(seconds: 3));
     expect(canvas.x, -2000);
-    expect(canvas.y, -275);
-    // Resting on the edge leaves the cursor exactly on the desktop corner.
-    expect(ffi.inputModel.moves.last.dx, closeTo(1919, 1));
+    expect(canvas.mobileMouseCursor, const Offset(370, 400));
+    expect(ffi.inputModel.moves.last.dx, closeTo(1896, 1));
 
-    // Moving the pointer again stops the edge pan.
-    canvas.moveDesktopMouse(300, 400);
+    // Leaving the band stops it, and the canvas does not roll back.
+    canvas.moveDesktopMouse(200, 400);
     await tester.pump(const Duration(seconds: 3));
-    expect(canvas.x, greaterThan(-2000));
+    expect(canvas.x, -2000);
+  });
+
+  testWidgets('resting on the view corner reaches the desktop corner',
+      (tester) async {
+    final ffi = mobileSession(tester);
+    final canvas = ffi.canvasModel..update(-1000, -275, 1.25);
+    canvas.moveDesktopMouse(399, 799);
+    await tester.pump(const Duration(seconds: 4));
+    expect(Offset(canvas.x, canvas.y), const Offset(-2000, -550));
+    expect(ffi.inputModel.moves.last.dx, closeTo(1919, 1));
+    // The peer conversion re-applies the top inset, which is non-zero when the
+    // host reports itself as a desktop (as it does under `flutter test`).
+    expect(ffi.inputModel.moves.last.dy,
+        closeTo((799 - CanvasModel.topToEdge - canvas.y) / 1.25, 1));
   });
 
   testWidgets('closing the keyboard keeps a zoomed desktop inside the viewport',

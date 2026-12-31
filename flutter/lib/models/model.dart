@@ -2235,24 +2235,12 @@ class EdgeScrollFallbackState {
   }
 }
 
-/// How the absolute mouse pointer moves the zoomed mobile canvas.
-///
-/// [middle] is the shipped rule: the cursor stops at the middle of the view and
-/// the canvas follows the pointer from there. [middleAuto] and [edgeAuto] also
-/// keep sliding the canvas while the pointer rests on a screen edge, and
-/// [edgeAuto] lets the cursor walk to the edge first, so panning to the limit
-/// leaves the cursor exactly on the desktop corner.
-enum MobileMousePanMode { middle, middleAuto, edgeAuto }
+/// How close to the view edge the pointer has to be before the mobile canvas
+/// slides. Measured in view pixels, so neither the remote resolution nor the
+/// zoom changes when the slide starts.
+const _kMobileEdgeBand = 40.0;
 
-final mobileMousePanMode = ValueNotifier(MobileMousePanMode.middle);
-
-String mobileMousePanModeLabel(MobileMousePanMode mode) => switch (mode) {
-      MobileMousePanMode.middle => '中线跟随',
-      MobileMousePanMode.middleAuto => '中线+边缘自动滑',
-      MobileMousePanMode.edgeAuto => '到边+边缘自动滑',
-    };
-
-const _kMobileEdgePanStep = 10.0;
+const _kMobileEdgePanStep = 12.0;
 
 class CanvasModel with ChangeNotifier {
   // image offset of canvas
@@ -2638,19 +2626,12 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  ({Offset pointer, Offset cursor, bool? rearmRightX, bool? rearmRightY})?
-      _mobilePanAnchor;
+  ({Offset pointer, Offset cursor})? _mobilePanAnchor;
 
   Timer? _mobileEdgePanTimer;
   double _mobileEdgePanX = 0;
   double _mobileEdgePanY = 0;
   Offset? _mobilePointer;
-
-  void setMobileMousePanMode(MobileMousePanMode mode) {
-    mobileMousePanMode.value = mode;
-    _stopMobileEdgePan();
-    _mobilePanAnchor = null;
-  }
 
   void _stopMobileEdgePan() {
     _mobileEdgePanTimer?.cancel();
@@ -2661,8 +2642,7 @@ class CanvasModel with ChangeNotifier {
 
   void _updateMobileEdgePan() {
     final pointer = _mobilePointer;
-    if (mobileMousePanMode.value == MobileMousePanMode.middle ||
-        pointer == null) {
+    if (pointer == null) {
       _stopMobileEdgePan();
       return;
     }
@@ -2671,16 +2651,16 @@ class CanvasModel with ChangeNotifier {
     var dx = 0.0;
     var dy = 0.0;
     if (limitX < 0) {
-      if (pointer.dx >= size.width - 1.5 && _x > limitX) {
+      if (pointer.dx >= size.width - _kMobileEdgeBand && _x > limitX) {
         dx = -_kMobileEdgePanStep;
-      } else if (pointer.dx <= 1.5 && _x < 0) {
+      } else if (pointer.dx <= _kMobileEdgeBand && _x < 0) {
         dx = _kMobileEdgePanStep;
       }
     }
     if (limitY < 0) {
-      if (pointer.dy >= size.height - 1.5 && _y > limitY) {
+      if (pointer.dy >= size.height - _kMobileEdgeBand && _y > limitY) {
         dy = -_kMobileEdgePanStep;
-      } else if (pointer.dy <= 1.5 && _y < 0) {
+      } else if (pointer.dy <= _kMobileEdgeBand && _y < 0) {
         dy = _kMobileEdgePanStep;
       }
     }
@@ -2722,105 +2702,24 @@ class CanvasModel with ChangeNotifier {
       return;
     }
     parent.target?.inputModel.handleMouse(
-        InputModel.getMouseEventMove(), anchor.pointer + mobileMouseCorrection,
-        moveCanvas: false);
+        InputModel.getMouseEventMove(), anchor.pointer, moveCanvas: false);
     notifyListeners();
     if (_mobileEdgePanX == 0 && _mobileEdgePanY == 0) _stopMobileEdgePan();
   }
 
   Offset? get mobileMouseCursor => _mobilePanAnchor?.cursor;
 
-  Offset get mobileMouseCorrection {
-    final anchor = _mobilePanAnchor;
-    return anchor == null ? Offset.zero : anchor.cursor - anchor.pointer;
-  }
-
-  /// Touch mouse mode pans once the cursor tries to pass the middle of the
-  /// screen: the cursor stays put while the canvas follows the finger 1:1.
-  /// The mouse maps its pointer the same way, so the remote cursor still moves
-  /// by exactly the pointer delta and the canvas reaches a limit half a screen
-  /// before the pointer does.
-  ///
-  /// The pointer stops at the panel edge, so when pan room is left it is parked
-  /// there: pulling back to the middle and pushing again continues, instead of
-  /// snapping the canvas and cursor to the edge.
-  static ({double offset, double cursor, bool? rearmRight}) _mobileFollowAxis(
-      double offset,
-      double pointer,
-      double previous,
-      double cursor,
-      double view,
-      double content,
-      bool? rearmRight,
-      double threshold) {
-    final limit = view - content;
-    final middle = threshold;
-    if (limit >= 0) return (offset: offset, cursor: pointer, rearmRight: null);
-    if (rearmRight != null) {
-      final crossed = rearmRight ? pointer <= middle : pointer >= middle;
-      if (!crossed) {
-        return (offset: offset, cursor: cursor, rearmRight: rearmRight);
-      }
-      previous = middle;
-      cursor = middle;
-      rearmRight = null;
-    }
-
-    final delta = pointer - previous;
-    var next = offset.clamp(limit, 0.0).toDouble();
-    var moved = cursor;
-    if (delta > 0) {
-      final toCursor = min(delta, max(0.0, middle - cursor));
-      moved = cursor + toCursor;
-      var rest = delta - toCursor;
-      if (rest > 0) {
-        final pan = min(rest, next - limit);
-        next -= pan;
-        moved += rest - pan;
-      }
-    } else if (delta < 0) {
-      final toCursor = max(delta, -max(0.0, cursor - middle));
-      moved = cursor + toCursor;
-      var rest = delta - toCursor;
-      if (rest < 0) {
-        final pan = max(rest, next);
-        next -= pan;
-        moved += rest - pan;
-      }
-    }
-    if (pointer >= view - 1 && next != limit) rearmRight = true;
-    if (pointer <= 0 && next != 0) rearmRight = false;
-    return (offset: next, cursor: moved, rearmRight: rearmRight);
-  }
-
+  /// The mouse maps its pointer straight onto the remote cursor, so the cursor
+  /// can rest on any edge or corner of the view. Panning only comes from the
+  /// pointer resting on the edge band, which is what lets the same absolute
+  /// pointer reach the far side of a zoomed desktop.
   void _moveMobileMouse(double x, double y) {
-    final pointer = Offset(x, y);
-    final anchor = _mobilePanAnchor;
-    final previous = anchor?.pointer ?? pointer;
-    final cursor = anchor?.cursor ?? pointer;
-    final mode = mobileMousePanMode.value;
-    final thresholdX = mode == MobileMousePanMode.edgeAuto
-        ? max(0.0, size.width - 1)
-        : size.width / 2;
-    final thresholdY = mode == MobileMousePanMode.edgeAuto
-        ? max(0.0, size.height - 1)
-        : size.height / 2;
-    final horizontal = _mobileFollowAxis(_x, x, previous.dx, cursor.dx,
-        size.width, getDisplayWidth() * _scale, anchor?.rearmRightX, thresholdX);
-    final vertical = _mobileFollowAxis(_y, y, previous.dy, cursor.dy,
-        size.height, getDisplayHeight() * _scale, anchor?.rearmRightY, thresholdY);
-    _mobilePanAnchor = (
-      pointer: pointer,
-      cursor: Offset(horizontal.cursor, vertical.cursor),
-      rearmRightX: horizontal.rearmRight,
-      rearmRightY: vertical.rearmRight,
+    final cursor = Offset(
+      x.clamp(0.0, max(0.0, size.width - 1)),
+      y.clamp(0.0, max(0.0, size.height - 1)),
     );
-    _mobilePointer = pointer;
-    if (horizontal.offset != _x || vertical.offset != _y) {
-      _x = horizontal.offset;
-      _y = vertical.offset;
-      notifyListeners();
-    }
+    _mobilePanAnchor = (pointer: cursor, cursor: cursor);
+    _mobilePointer = cursor;
     _updateMobileEdgePan();
   }
 
