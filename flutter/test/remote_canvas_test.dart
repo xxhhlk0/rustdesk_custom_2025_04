@@ -30,6 +30,23 @@ class _FFI extends Fake implements FFI {
   late final cursorModel = CursorModel(WeakReference(this));
   @override
   late final canvasModel = _Canvas(this);
+  @override
+  late final _InputCapture inputModel = _InputCapture(this);
+}
+
+class _InputCapture extends InputModel {
+  _InputCapture(FFI ffi) : super(WeakReference(ffi));
+  final moves = <Offset>[];
+  @override
+  Map<String, dynamic>? handleMouse(Map<String, dynamic> evt, Offset p,
+      {bool onExit = false, bool moveCanvas = true, bool edgeScroll = false}) {
+    final e = processEventToPeer(evt, p,
+        onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
+    if (e != null && e['type'] == '') {
+      moves.add(Offset(double.parse(e['x']), double.parse(e['y'])));
+    }
+    return e;
+  }
 }
 
 class _Canvas extends CanvasModel {
@@ -119,6 +136,30 @@ void main() {
     expect(canvas.x, -1819);
     move(399);
     expect(canvas.x, -1898);
+  });
+
+  testWidgets('the edge auto mode slides the canvas to the desktop corner',
+      (tester) async {
+    final ffi = mobileSession(tester);
+    final canvas = ffi.canvasModel
+      ..setMobileMousePanMode(MobileMousePanMode.edgeAuto)
+      ..update(-1000, -275, 1.25);
+    addTearDown(() => canvas.setMobileMousePanMode(MobileMousePanMode.middle));
+
+    canvas.moveDesktopMouse(200, 400);
+    canvas.moveDesktopMouse(399, 400);
+    // The cursor walks to the screen edge first, then the edge pans by itself.
+    expect(Offset(canvas.x, canvas.y), const Offset(-1000, -275));
+    await tester.pump(const Duration(seconds: 3));
+    expect(canvas.x, -2000);
+    expect(canvas.y, -275);
+    // Resting on the edge leaves the cursor exactly on the desktop corner.
+    expect(ffi.inputModel.moves.last.dx, closeTo(1919, 1));
+
+    // Moving the pointer again stops the edge pan.
+    canvas.moveDesktopMouse(300, 400);
+    await tester.pump(const Duration(seconds: 3));
+    expect(canvas.x, greaterThan(-2000));
   });
 
   testWidgets('closing the keyboard keeps a zoomed desktop inside the viewport',

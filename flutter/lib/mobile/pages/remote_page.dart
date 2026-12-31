@@ -846,12 +846,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     ];
   }
 
+  TTextMenu _mobilePanModeMenu() => TTextMenu(
+        child: Text('鼠标平移：'
+            '${mobileMousePanModeLabel(mobileMousePanMode.value)}'),
+        onPressed: () {
+          final modes = MobileMousePanMode.values;
+          final mode =
+              modes[(mobileMousePanMode.value.index + 1) % modes.length];
+          gFFI.canvasModel.setMobileMousePanMode(mode);
+          showToast('鼠标平移：${mobileMousePanModeLabel(mode)}');
+        },
+      );
+
   void showActions(String id) async {
     final size = MediaQuery.of(context).size;
     final x = 120.0;
     final y = size.height;
     final mobileActionMenus = _getMobileActionMenus();
-    final menus = toolbarControls(context, id, gFFI);
+    final menus = [...toolbarControls(context, id, gFFI), _mobilePanModeMenu()];
 
     final List<PopupMenuEntry<int>> more = [
       ...mobileActionMenus
