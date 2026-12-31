@@ -3,6 +3,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pan_repro/main.dart';
 
+final desktop = find.byKey(const ValueKey('desktop'));
+
+DesktopPainter frame(WidgetTester tester) =>
+    tester.widget<CustomPaint>(desktop).painter! as DesktopPainter;
+
 Offset remoteOf(WidgetTester tester) {
   final text =
       tester.widgetList<Text>(find.textContaining('光标远端')).single.data!;
@@ -11,44 +16,106 @@ Offset remoteOf(WidgetTester tester) {
   return Offset(xy[0], xy[1]);
 }
 
+Future<TestGesture> start(WidgetTester tester, PanMode mode) async {
+  tester.view.physicalSize = const Size(1000, 1800);
+  tester.view.devicePixelRatio = 2.125;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(const ReproApp());
+  await tester.pumpAndSettle();
+  for (var i = 0; i < mode.index; i++) {
+    await tester.tap(find.text('切换平移模式'));
+    await tester.pumpAndSettle();
+  }
+  expect(find.text(modeLabel(mode)), findsOneWidget);
+  final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await mouse.addPointer(location: tester.getCenter(desktop));
+  await mouse.moveTo(tester.getCenter(desktop));
+  await tester.pump();
+  return mouse;
+}
+
 void main() {
-  testWidgets('the edge auto mode pans to the desktop corner', (tester) async {
+  testWidgets('a fresh touch starts the cursor under the finger', (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 2.125;
+    addTearDown(tester.view.reset);
     await tester.pumpWidget(const ReproApp());
-    await tester.pump();
-    await tester.tap(find.text('切换平移模式'));
-    await tester.pump();
-    await tester.tap(find.text('切换平移模式'));
-    await tester.pump();
-    expect(find.textContaining('③ 到边+边缘自动滑'), findsWidgets);
+    await tester.pumpAndSettle();
 
-    final rect = tester.getRect(find.byKey(const ValueKey('desktop')));
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    await mouse.addPointer(location: rect.center);
-    await mouse.moveTo(rect.center);
+    final r = tester.getRect(desktop);
+    final finger = await tester.createGesture();
+    final first = r.topLeft + const Offset(60, 60);
+    final second = r.topLeft + const Offset(200, 300);
+    await finger.down(first);
     await tester.pump();
-    expect(find.textContaining('画布 0,0'), findsOneWidget);
+    expect(frame(tester).cursor, first - r.topLeft);
+    await finger.up();
+    await tester.pump();
 
-    // Reaching the limit leaves the pointer on the very corner of the desktop.
-    await mouse.moveTo(rect.bottomRight - const Offset(0.5, 0.5));
-    await tester.pump(const Duration(seconds: 4));
-    final corner = remoteOf(tester);
-    expect(corner.dx, greaterThanOrEqualTo(1919));
-    expect(corner.dy, greaterThanOrEqualTo(1079));
+    await finger.down(second);
+    await tester.pump();
+    expect(frame(tester).cursor, second - r.topLeft);
+    await finger.up();
+  });
+
+  testWidgets('pushing to the edge keeps progress instead of rolling back',
+      (tester) async {
+    final mouse = await start(tester, PanMode.middle);
+    final r = tester.getRect(desktop);
+    final edge = r.centerRight - const Offset(0.5, 0);
+
+    await mouse.moveTo(edge);
+    await tester.pump();
+    final first = frame(tester).x;
+    expect(first, lessThan(-100));
+
+    await mouse.moveTo(r.center);
+    await tester.pump();
+    expect(frame(tester).x, first);
+
+    await mouse.moveTo(edge);
+    await tester.pump();
+    expect(frame(tester).x, lessThan(first));
+
+    expect(frame(tester).cursor!.dx,
+        inInclusiveRange(0, tester.getSize(desktop).width - 1));
     await mouse.removePointer();
   });
 
-  testWidgets('the middle mode keeps the cursor near the middle', (tester) async {
-    await tester.pumpWidget(const ReproApp());
-    await tester.pump();
+  for (final mode in [PanMode.middleAuto, PanMode.edgeAuto]) {
+    testWidgets('$mode slides to the desktop corner when the pointer rests',
+        (tester) async {
+      final mouse = await start(tester, mode);
+      final r = tester.getRect(desktop);
+      await mouse.moveTo(r.bottomRight - const Offset(0.25, 0.25));
+      for (var i = 0; i < 400; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final f = frame(tester);
+        if (f.x <= r.width - 1920 * f.scale + 0.01 &&
+            f.y <= r.height - 1080 * f.scale + 0.01) {
+          break;
+        }
+      }
+      expect(remoteOf(tester), const Offset(1919, 1079));
+      final f = frame(tester);
+      expect(f.cursor!.dx, inInclusiveRange(0, r.width - 1));
+      expect(f.cursor!.dy, inInclusiveRange(0, r.height - 1));
+      await mouse.removePointer();
+    });
 
-    final rect = tester.getRect(find.byKey(const ValueKey('desktop')));
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    await mouse.addPointer(location: rect.center);
-    await mouse.moveTo(rect.center);
-    await mouse.moveTo(rect.bottomRight - const Offset(0.5, 0.5));
-    await tester.pump(const Duration(seconds: 4));
+    testWidgets('$mode stops sliding once the pointer leaves the canvas',
+        (tester) async {
+      final mouse = await start(tester, mode);
+      final r = tester.getRect(desktop);
+      await mouse.moveTo(r.bottomCenter - const Offset(0, 0.5));
+      await tester.pump(const Duration(milliseconds: 64));
+      final slid = frame(tester).y;
+      expect(slid, lessThan(0));
 
-    expect(remoteOf(tester).dx, lessThan(1300));
-    await mouse.removePointer();
-  });
+      await mouse.moveTo(Offset(r.center.dx, r.bottom + 40));
+      await tester.pump(const Duration(seconds: 1));
+      expect(frame(tester).y, slid);
+      await mouse.removePointer();
+    });
+  }
 }
