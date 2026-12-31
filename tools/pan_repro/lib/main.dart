@@ -68,8 +68,10 @@ class _PanPageState extends State<PanPage> {
   }
 
   void recenter() {
-    x = (view.width - contentW) / 2;
-    y = (view.height - contentH) / 2;
+    // Start on the top-left corner so the red marker is in sight and the first
+    // push goes towards the far corner.
+    x = 0;
+    y = 0;
     pointer = null;
     cursor = null;
     rearmX = null;
@@ -283,6 +285,7 @@ class _PanPageState extends State<PanPage> {
                 onPointerCancel: (_) => dragging = false,
                 child: ClipRect(
                   child: CustomPaint(
+                    key: const ValueKey('desktop'),
                     painter: DesktopPainter(
                       x: x,
                       y: y,
@@ -352,6 +355,9 @@ class _StatusBar extends StatelessWidget {
               style: const TextStyle(fontSize: 13)),
           Text('画布 ${x.round()},${y.round()}   光标远端 $remote / 1920,1080',
               style: const TextStyle(fontSize: 13)),
+          Text('把指针推到屏幕边停住，看画布是否自己滑到底、光标是否压在红块上',
+              style: TextStyle(
+                  fontSize: 12, color: Theme.of(context).hintColor)),
           const SizedBox(height: 8),
           Row(
             children: [
