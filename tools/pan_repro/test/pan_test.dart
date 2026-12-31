@@ -16,17 +16,12 @@ Offset remoteOf(WidgetTester tester) {
   return Offset(xy[0], xy[1]);
 }
 
-Future<TestGesture> start(WidgetTester tester, PanMode mode) async {
+Future<TestGesture> start(WidgetTester tester) async {
   tester.view.physicalSize = const Size(1000, 1800);
   tester.view.devicePixelRatio = 2.125;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(const ReproApp());
   await tester.pumpAndSettle();
-  for (var i = 0; i < mode.index; i++) {
-    await tester.tap(find.text('切换平移模式'));
-    await tester.pumpAndSettle();
-  }
-  expect(find.text(modeLabel(mode)), findsOneWidget);
   final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
   await mouse.addPointer(location: tester.getCenter(desktop));
   await mouse.moveTo(tester.getCenter(desktop));
@@ -34,8 +29,22 @@ Future<TestGesture> start(WidgetTester tester, PanMode mode) async {
   return mouse;
 }
 
+/// Pumps frames until the canvas reaches the far bottom-right corner.
+Future<void> settleToCorner(WidgetTester tester) async {
+  final r = tester.getRect(desktop);
+  for (var i = 0; i < 400; i++) {
+    await tester.pump(const Duration(milliseconds: 16));
+    final f = frame(tester);
+    if (f.x <= r.width - 1920 * f.scale + 0.01 &&
+        f.y <= r.height - 1080 * f.scale + 0.01) {
+      return;
+    }
+  }
+}
+
 void main() {
-  testWidgets('a fresh touch starts the cursor under the finger', (tester) async {
+  testWidgets('a fresh touch starts the cursor under the finger',
+      (tester) async {
     tester.view.physicalSize = const Size(1000, 1800);
     tester.view.devicePixelRatio = 2.125;
     addTearDown(tester.view.reset);
@@ -58,64 +67,65 @@ void main() {
     await finger.up();
   });
 
-  testWidgets('pushing to the edge keeps progress instead of rolling back',
+  testWidgets('the crosshair follows the mouse onto every screen edge',
       (tester) async {
-    final mouse = await start(tester, PanMode.middle);
+    final mouse = await start(tester);
     final r = tester.getRect(desktop);
-    final edge = r.centerRight - const Offset(0.5, 0);
-
-    await mouse.moveTo(edge);
+    for (final p in [
+      r.topLeft + const Offset(1, 1),
+      r.bottomRight - const Offset(1, 1),
+      r.center,
+    ]) {
+      await mouse.moveTo(p);
+      await tester.pump();
+      expect(frame(tester).cursor, p - r.topLeft);
+    }
+    await mouse.moveTo(r.bottomRight - const Offset(1, 1));
     await tester.pump();
-    final first = frame(tester).x;
-    expect(first, lessThan(-100));
-
-    await mouse.moveTo(r.center);
-    await tester.pump();
-    expect(frame(tester).x, first);
-
-    await mouse.moveTo(edge);
-    await tester.pump();
-    expect(frame(tester).x, lessThan(first));
-
-    expect(frame(tester).cursor!.dx,
-        inInclusiveRange(0, tester.getSize(desktop).width - 1));
+    expect(frame(tester).cursor!.dx, r.width - 1);
+    expect(frame(tester).cursor!.dy, r.height - 1);
     await mouse.removePointer();
   });
 
-  for (final mode in [PanMode.middleAuto, PanMode.edgeAuto]) {
-    testWidgets('$mode slides to the desktop corner when the pointer rests',
-        (tester) async {
-      final mouse = await start(tester, mode);
-      final r = tester.getRect(desktop);
-      await mouse.moveTo(r.bottomRight - const Offset(0.25, 0.25));
-      for (var i = 0; i < 400; i++) {
-        await tester.pump(const Duration(milliseconds: 16));
-        final f = frame(tester);
-        if (f.x <= r.width - 1920 * f.scale + 0.01 &&
-            f.y <= r.height - 1080 * f.scale + 0.01) {
-          break;
-        }
-      }
-      expect(remoteOf(tester), const Offset(1919, 1079));
-      final f = frame(tester);
-      expect(f.cursor!.dx, inInclusiveRange(0, r.width - 1));
-      expect(f.cursor!.dy, inInclusiveRange(0, r.height - 1));
-      await mouse.removePointer();
-    });
+  testWidgets('resting on the corner slides the canvas to the remote corner',
+      (tester) async {
+    final mouse = await start(tester);
+    final r = tester.getRect(desktop);
+    await mouse.moveTo(r.bottomRight - const Offset(1, 1));
+    await tester.pump();
+    await settleToCorner(tester);
+    expect(remoteOf(tester), const Offset(1919, 1079));
+    expect(frame(tester).cursor, r.bottomRight - r.topLeft - const Offset(1, 1));
+    await mouse.removePointer();
+  });
 
-    testWidgets('$mode stops sliding once the pointer leaves the canvas',
-        (tester) async {
-      final mouse = await start(tester, mode);
-      final r = tester.getRect(desktop);
-      await mouse.moveTo(r.bottomCenter - const Offset(0, 0.5));
-      await tester.pump(const Duration(milliseconds: 64));
-      final slid = frame(tester).y;
-      expect(slid, lessThan(0));
+  testWidgets('the edge band slides without dragging the crosshair',
+      (tester) async {
+    final mouse = await start(tester);
+    final r = tester.getRect(desktop);
+    final rest = r.bottomRight - const Offset(40, 40);
+    await mouse.moveTo(rest);
+    await tester.pump();
+    await settleToCorner(tester);
+    final f = frame(tester);
+    expect(f.x, lessThan(-100));
+    expect(f.cursor, rest - r.topLeft);
+    await mouse.removePointer();
+  });
 
-      await mouse.moveTo(Offset(r.center.dx, r.bottom + 40));
-      await tester.pump(const Duration(seconds: 1));
-      expect(frame(tester).y, slid);
-      await mouse.removePointer();
-    });
-  }
+  testWidgets('moving back from the edge stops sliding and keeps the canvas',
+      (tester) async {
+    final mouse = await start(tester);
+    final r = tester.getRect(desktop);
+    await mouse.moveTo(r.bottomRight - const Offset(1, 1));
+    await tester.pump();
+    await settleToCorner(tester);
+    final parked = frame(tester).x;
+
+    await mouse.moveTo(r.center);
+    await tester.pump(const Duration(seconds: 1));
+    expect(frame(tester).x, parked);
+    expect(frame(tester).cursor, r.center - r.topLeft);
+    await mouse.removePointer();
+  });
 }

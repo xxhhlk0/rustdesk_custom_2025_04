@@ -6,19 +6,14 @@ import 'package:flutter/material.dart';
 
 const double kDesktopWidth = 1920;
 const double kDesktopHeight = 1080;
-const double kEdgePanStep = 10;
 
-// A hardware mouse cursor stops a few pixels short of the panel edge, so the
-// edge has to be a band instead of the exact last pixel.
-const double kEdgeBand = 24;
+/// One 16 ms frame of edge sliding, in view pixels.
+const double kEdgePanStep = 12;
 
-enum PanMode { middle, middleAuto, edgeAuto }
-
-String modeLabel(PanMode mode) => switch (mode) {
-      PanMode.middle => '① 中线跟随（现状）',
-      PanMode.middleAuto => '② 中线+边缘自动滑',
-      PanMode.edgeAuto => '③ 到边+边缘自动滑',
-    };
+/// How close to a screen edge the pointer has to be before the canvas slides.
+/// A hardware mouse often stops a few pixels short of the panel edge, so this
+/// has to be a band rather than the very last pixel.
+const double kEdgeBand = 56;
 
 void main() => runApp(const ReproApp());
 
@@ -41,22 +36,21 @@ class PanPage extends StatefulWidget {
 }
 
 class _PanPageState extends State<PanPage> {
-  PanMode mode = PanMode.middle;
   double scale = 1.25;
   double x = 0;
   double y = 0;
   Size view = Size.zero;
   Offset? pointer;
-  Offset? cursor;
-  bool? rearmX;
-  bool? rearmY;
   bool dragging = false;
   bool onCanvas = false;
-  bool needsAnchor = true;
   Offset? clickPoint;
   Timer? edgeTimer;
   double edgeDx = 0;
   double edgeDy = 0;
+
+  /// The crosshair sits exactly under the mouse, so it can rest on any edge or
+  /// corner of the screen.
+  Offset? get cursor => pointer;
 
   double get contentW => kDesktopWidth * scale;
   double get contentH => kDesktopHeight * scale;
@@ -81,133 +75,28 @@ class _PanPageState extends State<PanPage> {
 
   void recenter() {
     dragging = false;
-    needsAnchor = true;
+    onCanvas = false;
     x = 0;
     y = 0;
     pointer = null;
-    cursor = null;
-    rearmX = null;
-    rearmY = null;
     clickPoint = null;
     stopEdgePan();
   }
-
-  void setMode(PanMode next) => setState(() {
-        mode = next;
-        recenter();
-      });
 
   void setScale(double next) => setState(() {
         scale = next;
         recenter();
       });
 
-  /// One axis of the pan rule. [cursorPos] and [threshold] are view pixels;
-  /// [offset] is the canvas offset in view pixels.
-  ({double offset, double cursor, bool? rearm}) follow(
-      double offset,
-      double pointerPos,
-      double previous,
-      double cursorPos,
-      double viewSize,
-      double content,
-      bool? rearmRight) {
-    final limit = viewSize - content;
-    if (limit >= 0) return (offset: offset, cursor: pointerPos, rearm: null);
-    final next = offset.clamp(limit, 0.0).toDouble();
-    var delta = pointerPos - previous;
-
-    // Edge mode: the cursor walks the whole view 1:1, panning only comes from
-    // resting on the edge. A canvas shift carries the cursor with it so it
-    // stays under the same screen pixel.
-    if (mode == PanMode.edgeAuto) {
-      return (
-        offset: next,
-        cursor: (cursorPos + delta + offset - next)
-            .clamp(0.0, viewSize - 1)
-            .toDouble(),
-        rearm: null,
-      );
-    }
-
-    final threshold = viewSize / 2;
-    if (rearmRight != null) {
-      final crossed =
-          rearmRight ? pointerPos <= threshold : pointerPos >= threshold;
-      if (!crossed) {
-        return (offset: next, cursor: cursorPos, rearm: rearmRight);
-      }
-      previous = threshold;
-      cursorPos = threshold;
-      rearmRight = null;
-      // The pull back to the centre moved the reference, not the canvas.
-      delta = pointerPos - previous;
-    }
-
-    var moved = cursorPos;
-    var pan = 0.0;
-    if (delta > 0) {
-      final toCursor = min(delta, max(0.0, threshold - cursorPos));
-      moved = cursorPos + toCursor;
-      final rest = delta - toCursor;
-      pan = min(rest, next - limit);
-      // Whatever the pan limit could not absorb still moves the cursor.
-      moved += rest - pan;
-    } else if (delta < 0) {
-      final toCursor = max(delta, -max(0.0, cursorPos - threshold));
-      moved = cursorPos + toCursor;
-      final rest = delta - toCursor;
-      pan = max(rest, next);
-      moved += rest - pan;
-    }
-    // Parked at the edge: pulling back must not roll the canvas back, that is
-    // what made the canvas oscillate instead of making progress.
-    if (pointerPos >= viewSize - kEdgeBand &&
-        moved >= threshold - 0.5 &&
-        next != limit) {
-      rearmRight = true;
-    }
-    if (pointerPos <= kEdgeBand && moved <= threshold + 0.5 && next != 0) {
-      rearmRight = false;
-    }
-    return (
-      offset: (next - pan).clamp(limit, 0.0).toDouble(),
-      cursor: moved.clamp(0.0, viewSize - 1).toDouble(),
-      rearm: rearmRight,
-    );
-  }
-
-  void move(Offset local, {bool anchor = false}) {
+  void move(Offset local) {
     if (view.isEmpty) return;
     onCanvas = true;
     final p = Offset(
       local.dx.clamp(0.0, view.width - 1).toDouble(),
       local.dy.clamp(0.0, view.height - 1).toDouble(),
     );
-    // A fresh stroke (touch down, or the pointer re-entering) starts the
-    // cursor under the finger instead of dragging it from where it last was.
-    if (anchor || pointer == null || cursor == null) {
-      setState(() {
-        pointer = p;
-        cursor = p;
-        rearmX = null;
-        rearmY = null;
-        clickPoint = null;
-      });
-      updateEdgePan();
-      return;
-    }
-    final horizontal = follow(x, p.dx, pointer!.dx, cursor!.dx, view.width,
-        contentW, rearmX);
-    final vertical = follow(y, p.dy, pointer!.dy, cursor!.dy, view.height,
-        contentH, rearmY);
     setState(() {
       pointer = p;
-      cursor = Offset(horizontal.cursor, vertical.cursor);
-      rearmX = horizontal.rearm;
-      rearmY = vertical.rearm;
-      x = horizontal.offset;
-      y = vertical.offset;
       clickPoint = null;
     });
     updateEdgePan();
@@ -215,7 +104,7 @@ class _PanPageState extends State<PanPage> {
 
   void updateEdgePan() {
     final p = onCanvas ? pointer : null;
-    if (mode == PanMode.middle || p == null || cursor == null) {
+    if (p == null) {
       stopEdgePan();
       return;
     }
@@ -246,35 +135,34 @@ class _PanPageState extends State<PanPage> {
   }
 
   void tickEdge() {
-    if (cursor == null) {
+    var dx = edgeDx;
+    var dy = edgeDy;
+    if (dx != 0) {
+      final next = (x + dx).clamp(limitX, 0.0).toDouble();
+      if (next == x) {
+        dx = 0;
+      } else {
+        x = next;
+      }
+    }
+    if (dy != 0) {
+      final next = (y + dy).clamp(limitY, 0.0).toDouble();
+      if (next == y) {
+        dy = 0;
+      } else {
+        y = next;
+      }
+    }
+    edgeDx = dx;
+    edgeDy = dy;
+    if (dx == 0 && dy == 0) {
       stopEdgePan();
+      if (mounted) setState(() {});
       return;
     }
-    var moved = false;
-    if (edgeDx != 0 && limitX < 0) {
-      final next = (x + edgeDx).clamp(limitX, 0.0).toDouble();
-      moved = next != x;
-      x = next;
-      if (next == limitX || next == 0) edgeDx = 0;
-    }
-    if (edgeDy != 0 && limitY < 0) {
-      final next = (y + edgeDy).clamp(limitY, 0.0).toDouble();
-      moved = moved || next != y;
-      y = next;
-      if (next == limitY || next == 0) edgeDy = 0;
-    }
-    if (!moved) {
-      stopEdgePan();
-      return;
-    }
-    setState(() {
-      // The cursor stays on the same screen pixel while the desktop slides.
-      cursor = Offset(
-        (cursor!.dx - edgeDx).clamp(0.0, view.width - 1).toDouble(),
-        (cursor!.dy - edgeDy).clamp(0.0, view.height - 1).toDouble(),
-      );
-    });
-    if (edgeDx == 0 && edgeDy == 0) stopEdgePan();
+    // Only the canvas moves. The crosshair stays under the mouse, and because
+    // the canvas moved, the remote cursor keeps advancing.
+    setState(() {});
   }
 
   void stopEdgePan() {
@@ -294,7 +182,7 @@ class _PanPageState extends State<PanPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(modeLabel(mode), style: const TextStyle(fontSize: 16)),
+        title: const Text('画布平移测试', style: TextStyle(fontSize: 16)),
         actions: [
           IconButton(
             tooltip: '复位',
@@ -324,30 +212,21 @@ class _PanPageState extends State<PanPage> {
               }
               return MouseRegion(
                 cursor: SystemMouseCursors.none,
-                onEnter: (_) => needsAnchor = true,
                 onExit: (_) {
                   onCanvas = false;
                   dragging = false;
-                  needsAnchor = true;
                   stopEdgePan();
                 },
                 child: Listener(
                   behavior: HitTestBehavior.opaque,
-                  onPointerHover: (event) {
-                    move(event.localPosition, anchor: needsAnchor);
-                    needsAnchor = false;
-                  },
+                  onPointerHover: (event) => move(event.localPosition),
                   onPointerDown: (event) {
                     dragging = true;
-                    move(event.localPosition,
-                        anchor: needsAnchor ||
-                            event.kind != PointerDeviceKind.mouse);
-                    needsAnchor = false;
+                    move(event.localPosition);
                   },
                   onPointerMove: (event) {
                     if (dragging || event.kind == PointerDeviceKind.mouse) {
-                      move(event.localPosition, anchor: needsAnchor);
-                      needsAnchor = false;
+                      move(event.localPosition);
                     }
                   },
                   onPointerUp: (event) {
@@ -376,13 +255,10 @@ class _PanPageState extends State<PanPage> {
             }),
           ),
           _StatusBar(
-            mode: mode,
             scale: scale,
             x: x,
             y: y,
             remote: remote,
-            onMode: () =>
-                setMode(PanMode.values[(mode.index + 1) % PanMode.values.length]),
             onScale: () => setScale(switch (scale) {
                   1.0 => 1.25,
                   1.25 => 1.5,
@@ -397,21 +273,17 @@ class _PanPageState extends State<PanPage> {
 
 class _StatusBar extends StatelessWidget {
   const _StatusBar({
-    required this.mode,
     required this.scale,
     required this.x,
     required this.y,
     required this.remote,
-    required this.onMode,
     required this.onScale,
   });
 
-  final PanMode mode;
   final double scale;
   final double x;
   final double y;
   final Offset? remote;
-  final VoidCallback onMode;
   final VoidCallback onScale;
 
   @override
@@ -426,7 +298,7 @@ class _StatusBar extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('模式 ${modeLabel(mode)}   缩放 ${scale}x',
+          Text('缩放 ${scale}x   贴边 ${kEdgeBand.round()}px 自动滑',
               style: const TextStyle(fontSize: 13)),
           SizedBox(
             height: 22,
@@ -439,7 +311,7 @@ class _StatusBar extends StatelessWidget {
                       fontSize: 13, fontWeight: FontWeight.w600)),
             ),
           ),
-          Text('推到屏幕边停住：画布应自己滑到底，光标应压在角落红块上',
+          Text('准星跟着鼠标走；把准星压到屏幕边缘停住，画布自动滑到远端边界',
               style:
                   TextStyle(fontSize: 12, color: Theme.of(context).hintColor)),
           const SizedBox(height: 8),
@@ -447,11 +319,6 @@ class _StatusBar extends StatelessWidget {
             children: [
               Expanded(
                 child: FilledButton(
-                    onPressed: onMode, child: const Text('切换平移模式')),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton(
                     onPressed: onScale, child: const Text('切换缩放')),
               ),
             ],
