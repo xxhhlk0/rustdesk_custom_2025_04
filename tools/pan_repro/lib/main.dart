@@ -1,19 +1,22 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
-const double kDesktopWidth = 1920;
-const double kDesktopHeight = 1080;
+const double kDesktopWidth = 2560;
+const double kDesktopHeight = 1600;
 
 /// One 16 ms frame of edge sliding, in view pixels.
 const double kEdgePanStep = 12;
 
 /// How close to a screen edge the pointer has to be before the canvas slides.
-/// A hardware mouse often stops a few pixels short of the panel edge, so this
-/// has to be a band rather than the very last pixel.
-const double kEdgeBand = 56;
+/// Measured in this screen's logical pixels, so the remote resolution does not
+/// change when the slide kicks in. A hardware mouse often stops a few pixels
+/// short of the panel edge, so this has to be a band rather than the last pixel.
+const double kEdgeBand = 40;
 
 void main() => runApp(const ReproApp());
 
@@ -47,6 +50,7 @@ class _PanPageState extends State<PanPage> {
   Timer? edgeTimer;
   double edgeDx = 0;
   double edgeDy = 0;
+  ui.Image? desktopImage;
 
   /// The crosshair sits exactly under the mouse, so it can rest on any edge or
   /// corner of the screen.
@@ -68,8 +72,31 @@ class _PanPageState extends State<PanPage> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    _loadDesktopImage();
+  }
+
+  Future<void> _loadDesktopImage() async {
+    try {
+      final data = await rootBundle.load('assets/desktop.webp');
+      final codec = await ui.instantiateImageCodec(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+      final frame = await codec.getNextFrame();
+      if (!mounted) {
+        frame.image.dispose();
+        return;
+      }
+      setState(() => desktopImage = frame.image);
+    } catch (e) {
+      debugPrint('desktop image load failed: $e');
+    }
+  }
+
+  @override
   void dispose() {
     edgeTimer?.cancel();
+    desktopImage?.dispose();
     super.dispose();
   }
 
@@ -246,6 +273,7 @@ class _PanPageState extends State<PanPage> {
                         scale: scale,
                         cursor: cursor,
                         clickPoint: clickPoint,
+                        image: desktopImage,
                       ),
                       size: Size.infinite,
                     ),
@@ -290,7 +318,7 @@ class _StatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final hint = remote == null
         ? '光标未定位：先移动一下鼠标或按屏幕一下'
-        : '画布 ${x.round()},${y.round()}   光标远端 ${remote!.dx.toInt()}, ${remote!.dy.toInt()} / 1920,1080';
+        : '画布 ${x.round()},${y.round()}   光标远端 ${remote!.dx.toInt()}, ${remote!.dy.toInt()} / ${kDesktopWidth.toInt()},${kDesktopHeight.toInt()}';
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -336,6 +364,7 @@ class DesktopPainter extends CustomPainter {
     required this.scale,
     required this.cursor,
     required this.clickPoint,
+    required this.image,
   });
 
   final double x;
@@ -343,6 +372,7 @@ class DesktopPainter extends CustomPainter {
   final double scale;
   final Offset? cursor;
   final Offset? clickPoint;
+  final ui.Image? image;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -352,15 +382,25 @@ class DesktopPainter extends CustomPainter {
     canvas.translate(x, y);
     canvas.scale(scale);
     final desktop = Rect.fromLTWH(0, 0, kDesktopWidth, kDesktopHeight);
-    canvas.drawRect(desktop, Paint()..color = const Color(0xFFF5F5F5));
-    final grid = Paint()
-      ..color = const Color(0xFFD0D0D0)
-      ..strokeWidth = 2;
-    for (var gx = 0.0; gx <= kDesktopWidth; gx += 120) {
-      canvas.drawLine(Offset(gx, 0), Offset(gx, kDesktopHeight), grid);
-    }
-    for (var gy = 0.0; gy <= kDesktopHeight; gy += 120) {
-      canvas.drawLine(Offset(0, gy), Offset(kDesktopWidth, gy), grid);
+    final img = image;
+    if (img != null) {
+      canvas.drawImageRect(
+        img,
+        Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+        desktop,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    } else {
+      canvas.drawRect(desktop, Paint()..color = const Color(0xFFF5F5F5));
+      final grid = Paint()
+        ..color = const Color(0xFFD0D0D0)
+        ..strokeWidth = 2;
+      for (var gx = 0.0; gx <= kDesktopWidth; gx += 120) {
+        canvas.drawLine(Offset(gx, 0), Offset(gx, kDesktopHeight), grid);
+      }
+      for (var gy = 0.0; gy <= kDesktopHeight; gy += 120) {
+        canvas.drawLine(Offset(0, gy), Offset(kDesktopWidth, gy), grid);
+      }
     }
     canvas.drawRect(
         desktop,
@@ -369,7 +409,11 @@ class DesktopPainter extends CustomPainter {
           ..strokeWidth = 8
           ..color = const Color(0xFF1A73E8));
     const corner = 200.0;
-    final cornerPaint = Paint()..color = const Color(0xFFE53935);
+    final cornerPaint = Paint()..color = const Color(0x4DE53935);
+    final cornerEdge = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 8
+      ..color = const Color(0xFFD32F2F);
     final corners = <String, Offset>{
       '左上': Offset.zero,
       '右上': Offset(kDesktopWidth - corner, 0),
@@ -378,10 +422,13 @@ class DesktopPainter extends CustomPainter {
     };
     corners.forEach((label, topLeft) {
       canvas.drawRect(topLeft & const Size(corner, corner), cornerPaint);
-      _text(canvas, label, topLeft + const Offset(24, 24), Colors.white, 48);
+      canvas.drawRect(topLeft & const Size(corner, corner), cornerEdge);
+      final at = topLeft + const Offset(24, 24);
+      canvas.drawRect(
+          (at - const Offset(10, 10)) & const Size(140, 74),
+          Paint()..color = const Color(0xCCD32F2F));
+      _text(canvas, label, at, Colors.white, 48);
     });
-    _text(canvas, '1920 x 1080 假桌面',
-        const Offset(40, kDesktopHeight / 2 - 30), Colors.black54, 64);
     if (clickPoint != null) {
       canvas.drawCircle(clickPoint!, 26, Paint()..color = Colors.green);
       canvas.drawCircle(
@@ -425,5 +472,6 @@ class DesktopPainter extends CustomPainter {
       old.y != y ||
       old.scale != scale ||
       old.cursor != cursor ||
-      old.clickPoint != clickPoint;
+      old.clickPoint != clickPoint ||
+      old.image != image;
 }

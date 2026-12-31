@@ -35,8 +35,8 @@ Future<void> settleToCorner(WidgetTester tester) async {
   for (var i = 0; i < 400; i++) {
     await tester.pump(const Duration(milliseconds: 16));
     final f = frame(tester);
-    if (f.x <= r.width - 1920 * f.scale + 0.01 &&
-        f.y <= r.height - 1080 * f.scale + 0.01) {
+    if (f.x <= r.width - kDesktopWidth * f.scale + 0.01 &&
+        f.y <= r.height - kDesktopHeight * f.scale + 0.01) {
       return;
     }
   }
@@ -67,6 +67,21 @@ void main() {
     await finger.up();
   });
 
+  testWidgets('the desktop screenshot is decoded and painted', (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 2.125;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const ReproApp());
+    await tester.pump();
+    // Decoding the asset needs real async time, which the fake clock here only
+    // grants inside runAsync.
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 500)));
+    await tester.pump();
+    expect(frame(tester).image, isNotNull);
+    expect(frame(tester).image!.width, kDesktopWidth);
+  });
+
   testWidgets('the crosshair follows the mouse onto every screen edge',
       (tester) async {
     final mouse = await start(tester);
@@ -94,7 +109,8 @@ void main() {
     await mouse.moveTo(r.bottomRight - const Offset(1, 1));
     await tester.pump();
     await settleToCorner(tester);
-    expect(remoteOf(tester), const Offset(1919, 1079));
+    expect(remoteOf(tester),
+        Offset(kDesktopWidth - 1, kDesktopHeight - 1));
     expect(frame(tester).cursor, r.bottomRight - r.topLeft - const Offset(1, 1));
     await mouse.removePointer();
   });
