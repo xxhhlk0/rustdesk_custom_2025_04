@@ -360,7 +360,7 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: false
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -750,7 +750,7 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: false
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -1319,7 +1319,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
-          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}/ ./src/ \
             --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
             --region auto
           mv ./src/generated_bridge.dart ./flutter/lib/
@@ -1381,12 +1381,6 @@ jobs:
           on_retry_command: |
             echo "Retrying vcpkg install, cleaning up..."
             rm -rf "${VCPKG_ROOT}/buildtrees" "${VCPKG_ROOT}/packages" || true
-
-      - name: Save vcpkg binary cache
-        if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
-        uses: ./.github/actions/vcpkg-cache-save
-        with:
-          name: ${{ matrix.job.target }}
 
       - name: Show version information (Rust, cargo, Clang)
         shell: bash
@@ -1613,6 +1607,19 @@ jobs:
           git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
           git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
           git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
+      - name: Check JNI natives are in ffi.FFI
+        shell: bash
+        run: |
+          bad=0
+          grep -rnE --include='*.rs' 'fn Java_' src libs | grep -v 'fn Java_ffi_FFI_' && bad=1
+          grep -rl --include='*.kt' 'external fun' flutter/android \
+            | grep -vx 'flutter/android/app/src/main/kotlin/ffi.kt' && bad=1
+          grep -rn --include='*.rs' 'com/carriez' src libs && bad=1
+          if [ "$bad" = 1 ]; then
+            echo "::error::Declare Android natives in ffi.FFI, export them as Java_ffi_FFI_*, and do not look up app classes by name (see AGENTS.md)"
+            exit 1
+          fi
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -2320,7 +2327,6 @@ jobs:
       # The container's meson is too old to build libdrmtap, so build it here from the pin in
       # build.py and hand the .so to the container below via DRMTAP_PREBUILT_DIR.
       - name: Build libdrmtap
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         run: |
           sudo apt-get install -y meson ninja-build pkg-config \
             libdrm-dev libegl1-mesa-dev libgles2-mesa-dev
@@ -2433,7 +2439,7 @@ jobs:
               echo "cargo fetch failed (attempt $i), retrying in 60s..."
               sleep 60
             done
-            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste --release
+            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
@@ -2626,9 +2632,7 @@ jobs:
   # their sonames change between distribution releases. opus, libyuv and libsodium, whose sonames
   # are stable, come from the distribution (linux-pkg-config). Like the other Linux debs it carries
   # the drm backend and libdrmtap, off until allow-drm-capture is on.
-  # Built only when uploading (nightly, tags), as build-rustdesk-linux builds aarch64.
   build-rustdesk-linux-riscv64:
-    if: ${{ inputs.upload-artifact }}
     needs: [generate-bridge]
     name: build rustdesk linux riscv64
     runs-on: ubuntu-24.04
@@ -2661,7 +2665,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
-          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact-flutter-3.44/ ./src/ \
             --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
             --region auto
           mv ./src/generated_bridge.dart ./flutter/lib/
@@ -2672,54 +2676,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Setup vcpkg with retry
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 30
-          max_attempts: 5
-          retry_wait_seconds: 60
-          command: |
-            # Download vcpkg if not exists
-            if [ ! -d "/opt/artifacts/vcpkg/.git" ]; then
-              git clone https://github.com/microsoft/vcpkg.git /opt/artifacts/vcpkg
-              cd /opt/artifacts/vcpkg
-              git checkout ${{ env.VCPKG_COMMIT_ID }}
-            fi
-            # Bootstrap vcpkg
-            cd /opt/artifacts/vcpkg
-            ./bootstrap-vcpkg.sh -disableMetrics
-          on_retry_command: |
-            echo "Retrying vcpkg setup..."
-            rm -rf /opt/artifacts/vcpkg || true
-
-      # vcpkg 2026.07.29's SPDX scripts require CMake 4.3+, runners ship CMake 3.31.
-      - name: Install CMake for vcpkg
-        run: |
-          python3 -m pip install --user "cmake==${VCPKG_CMAKE_VERSION}"
-          user_base="$(python3 -m site --user-base)"
-          "${user_base}/bin/cmake" --version
-          echo "${user_base}/bin" >> "${GITHUB_PATH}"
-
-      - name: Set VCPKG_ROOT
-        run: echo "VCPKG_ROOT=/opt/artifacts/vcpkg" >> $GITHUB_ENV
-
-      - name: Install vcpkg dependencies
-        run: |
-          sudo apt install -y libva-dev && apt show libva-dev
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet x64-linux \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-x64-linux-rel-out.log" || true
+      - name: Install cross toolchain and riscv64 libraries
         shell: bash
         run: |
           set -euo pipefail
@@ -2962,6 +2919,17 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           files: |
             ${{ env.DEB }}
+
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp "${{ env.DEB }}" s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/riscv64/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-linux-sciter:
     runs-on: ${{ matrix.job.on }}
