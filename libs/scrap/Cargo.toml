@@ -99,8 +99,9 @@ zbus = { version = "3.15", optional = true }
 #   编成 FORCEINTRA (普通 I 帧, 包不带 KEY 标志), 上层 pending_idr 看门狗等不到
 #   key=1 → 每 ~2.5s 重建一次编码器形成风暴 → >60fps 会话周期性卡顿。
 #   forced-idr=1 让强制关键帧走 FORCEIDR (真 IDR)。
+# + encode_repeat: 静态画面刷新 (EncodeInput::Repeat) 复用上次输入的 surface 槽位。
 git = "https://github.com/xxhhlk0/hwcodec"
-rev = "27e8697836286166240fd6c963dee7233b2539ac"
+rev = "e78a834bde0a66647fced0c0be69dfcdbc9f7ad0"
 optional = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
