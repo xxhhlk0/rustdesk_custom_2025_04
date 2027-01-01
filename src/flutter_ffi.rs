@@ -3204,4 +3204,36 @@ pub mod server_side {
             log::error!("Failed to sync input service state: {}", e);
         }
     }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_setVideoSurface(
+        env: JNIEnv,
+        _class: JClass,
+        surface: JObject,
+    ) {
+        scrap::mediacodec_surface::set_window_from_java(
+            env.get_native_interface(),
+            surface.as_raw(),
+        );
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_isSurfaceFrameReady(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        jboolean::from(scrap::mediacodec_surface::frame_rendered())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_getVideoSurfaceSize(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let mut env = env;
+        let (w, h) = scrap::mediacodec_surface::surface_size();
+        env.new_string(format!("{}x{}", w, h))
+            .unwrap_or_default()
+            .into_raw()
+    }
 }

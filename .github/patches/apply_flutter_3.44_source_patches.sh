@@ -20,10 +20,16 @@
 #
 # Remove this script (and commit the changes) once upstream bumps Flutter across the board.
 #
-# Run from the repository root. sed is used (not a git-apply patch) because the checked-out
-# sources are CRLF on the windows-11-arm runner; the substitutions below are anchor-free and
-# therefore CRLF-safe. The calls are GNU sed (`sed -i` without a suffix); the macOS arm64 job
-# puts GNU sed first on PATH because BSD sed rejects them.
+# Run from the repository root.
+#
+# The substitutions are done by an embedded Python script, not by sed:
+#   - GNU sed uses `sed -i 'expr' file`, BSD sed (macOS) needs `sed -i '' 'expr' file`;
+#     on macOS the GNU form makes sed treat the expression as the backup suffix and die with
+#     `sed: 1: "flutter/lib/common.dart": invalid command code f`.
+#   - the multi-line replacements rely on a backslash-newline inside the sed replacement,
+#     which BSD sed does not interpret the same way.
+#   Python 3 is present on every runner we use (ubuntu / macos / windows) and behaves the
+#   same everywhere. It also keeps the checked-out CRLF sources intact (windows-11-arm).
 #
 # flutter_3.44_pubspec.lock.diff is a diff against flutter/pubspec.lock holding the entries that
 # resolve differently under Flutter 3.44 with the bumps below: mostly packages the Flutter SDK
@@ -162,26 +168,120 @@ if ! is_unpatched_state; then
 fi
 
 # The 3.44 lock entries (see the header), first so a diff that no longer fits stops the script
-# before any source is touched. Both sides go in as LF, whatever the checkout made them.
-sed -i 's/\r$//' flutter/pubspec.lock
-sed 's/\r$//' .github/patches/flutter_3.44_pubspec.lock.diff | git apply
-# ThemeData API renames (Flutter 3.27+):
-sed -i 's/dialogTheme: DialogTheme(/dialogTheme: DialogThemeData(/g' flutter/lib/common.dart
-sed -i 's/tabBarTheme: const TabBarTheme(/tabBarTheme: const TabBarThemeData(/g' flutter/lib/common.dart
-sed -i '/static ThemeData lightTheme = ThemeData(/,/static ThemeData darkTheme = ThemeData(/s/dialogTheme: DialogThemeData(/dialogTheme: DialogThemeData(\
-      backgroundColor: Colors.white,/' flutter/lib/common.dart
-sed -i '/static ThemeData darkTheme = ThemeData(/,/scrollbarTheme: scrollbarThemeDark,/s/dialogTheme: DialogThemeData(/dialogTheme: DialogThemeData(\
-      backgroundColor: Color(0xFF18191E),/' flutter/lib/common.dart
-# Dependency bumps required by the newer Dart/Flutter:
-sed -i 's/extended_text: 14.0.0/extended_text: 15.0.2/' flutter/pubspec.yaml
-sed -i 's/google_fonts: \^6.2.1/google_fonts: ^8.1.0/' flutter/pubspec.yaml
-# DialogTextField keeps the caret when a desktop field regains focus (see the header):
-sed -i 's/inputFormatters: inputFormatters,/inputFormatters: inputFormatters,\
-                selectAllOnFocus: isDesktop ? false : null,/' flutter/lib/common/widgets/dialog.dart
-# Refreshing suggestions rewrites the remote ID and invalidates its selection.
-# Flutter 3.44 then applies the focus selection policy even while the field stays focused.
-sed -i 's/controller: fieldTextEditingController,/controller: fieldTextEditingController,\
-                          selectAllOnFocus: isDesktop ? false : null,/' "$CONNECTION_PAGE"
+# before any source is touched; then the source substitutions. All done in Python, see the header.
+python3 - <<'PY'
+import subprocess
+import sys
+
+COMMON = 'flutter/lib/common.dart'
+PUBSPEC = 'flutter/pubspec.yaml'
+PUBSPEC_LOCK = 'flutter/pubspec.lock'
+DIALOG = 'flutter/lib/common/widgets/dialog.dart'
+CONNECTION = 'flutter/lib/desktop/pages/connection_page.dart'
+LOCK_DIFF = '.github/patches/flutter_3.44_pubspec.lock.diff'
+
+NEEDLE = 'dialogTheme: DialogThemeData('
+WHITE = '      backgroundColor: Colors.white,'
+DARK = '      backgroundColor: Color(0xFF18191E),'
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read().decode('utf-8')
+
+
+def write(path, text):
+    with open(path, 'wb') as f:
+        f.write(text.encode('utf-8'))
+
+
+def eol_of(text):
+    return '\r\n' if '\r\n' in text else '\n'
+
+
+def insert_after_needle(lines, start_marker, end_marker, needle, insert_text, eol):
+    """Inside [start_marker, end_marker] (both inclusive), append insert_text on a new
+    line right after the first occurrence of needle on a line."""
+    out = []
+    in_range = False
+    for line in lines:
+        body = line.rstrip('\r\n')
+        term = line[len(body):]
+        if in_range and needle in body:
+            pos = body.index(needle)
+            body = body[:pos] + needle + eol + insert_text + body[pos + len(needle):]
+            out.append(body + term)
+            continue
+        out.append(line)
+        if not in_range:
+            if start_marker in body:
+                in_range = True
+        elif end_marker in body:
+            in_range = False
+    return out
+
+
+def insert_line_after(needle, insert_text, path):
+    text = read(path)
+    eol = eol_of(text)
+    lines = text.splitlines(keepends=True)
+    out = []
+    done = False
+    for line in lines:
+        body = line.rstrip('\r\n')
+        term = line[len(body):]
+        out.append(line)
+        if not done and needle in body:
+            out.append(insert_text + (term or eol))
+            done = True
+    write(path, ''.join(out))
+
+
+# 0) lock entries: both sides go in as LF, whatever the checkout made them
+lock = read(PUBSPEC_LOCK)
+write(PUBSPEC_LOCK, lock.replace('\r\n', '\n'))
+lock_diff = read(LOCK_DIFF).replace('\r\n', '\n')
+p = subprocess.run(['git', 'apply'], input=lock_diff.encode('utf-8'))
+if p.returncode != 0:
+    sys.exit('git apply of flutter_3.44_pubspec.lock.diff failed')
+
+# 1) ThemeData API renames (Flutter 3.27+)
+common = read(COMMON)
+eol = eol_of(common)
+common = common.replace('dialogTheme: DialogTheme(', 'dialogTheme: DialogThemeData(')
+common = common.replace('tabBarTheme: const TabBarTheme(', 'tabBarTheme: const TabBarThemeData(')
+
+# 2) dialog background colors, per theme block
+lines = common.splitlines(keepends=True)
+lines = insert_after_needle(
+    lines,
+    'static ThemeData lightTheme = ThemeData(',
+    'static ThemeData darkTheme = ThemeData(',
+    NEEDLE, WHITE, eol)
+lines = insert_after_needle(
+    lines,
+    'static ThemeData darkTheme = ThemeData(',
+    'scrollbarTheme: scrollbarThemeDark,',
+    NEEDLE, DARK, eol)
+write(COMMON, ''.join(lines))
+
+# 3) Dependency bumps required by the newer Dart/Flutter
+pubspec = read(PUBSPEC)
+pubspec = pubspec.replace('extended_text: 14.0.0', 'extended_text: 15.0.2')
+pubspec = pubspec.replace('google_fonts: ^6.2.1', 'google_fonts: ^8.1.0')
+write(PUBSPEC, pubspec)
+
+# 4) DialogTextField keeps the caret when a desktop field regains focus (see the header)
+insert_line_after('inputFormatters: inputFormatters,',
+                  '                selectAllOnFocus: isDesktop ? false : null,', DIALOG)
+
+# 5) Refreshing suggestions rewrites the remote ID and invalidates its selection.
+#    Flutter 3.44 then applies the focus selection policy even while the field stays focused.
+insert_line_after('controller: fieldTextEditingController,',
+                  '                          selectAllOnFocus: isDesktop ? false : null,', CONNECTION)
+
+print('Flutter 3.44 source patches applied.')
+PY
 
 # Fail loudly if any expected substitution did not produce the complete state.
 if ! is_complete_patch_state; then

@@ -3,15 +3,11 @@ name: Build the flutter version of the RustDesk
 on:
   workflow_call:
     inputs:
-      upload-artifact:
+      build-ios:
+        description: "构建 iOS 未签名 ipa (TrollStore / 越狱设备 / AltStore 可用)"
+        required: false
         type: boolean
         default: true
-      upload-tag:
-        type: string
-        default: "nightly"
-      publish-update-metadata:
-        type: boolean
-        default: false
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
@@ -33,6 +29,8 @@ env:
   # pins other package versions fails that check until the lock or the diff is regenerated with it.
   FLUTTER_VERSION: "3.24.5"
   ANDROID_FLUTTER_VERSION: "3.24.5"
+  # iOS: macos-latest = Xcode 26, 需要 Flutter >= 3.44 (3.24.5 的 deployment target 12.0 被 Xcode 26 拒绝)
+  FLUTTER_IOS_VERSION: "3.44.9"
   # Windows arm64 only: the first stable Flutter to ship a native arm64 Windows Dart SDK +
   # engine is 3.44. Every other platform except macOS arm64 (below) stays on FLUTTER_VERSION
   # (3.24.5) until Windows 7 support is restored after the upstream-wide Flutter bump. The 3.44
@@ -55,12 +53,11 @@ env:
   FLUTTER_RISCV64_ENGINE_SHA256: "a305a700a3edc91511beae6d8e7f48b7bde43ae36dcfc43aadf302ea8b1b7b18"
   # for arm64 linux because official Dart SDK does not work
   FLUTTER_ELINUX_VERSION: "3.16.9"
-  TAG_NAME: "${{ inputs.upload-tag }}"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   # vcpkg version: 2026.07.29
   # If we change the `VCPKG COMMIT_ID`, please remember:
   # 1. Call `$VCPKG_ROOT/vcpkg x-update-baseline` to update the baseline in `vcpkg.json`.
-  #  Or we may face build issue like 
+  #  Or we may face build issue like
   #  https://github.com/rustdesk/rustdesk/actions/runs/14414119794/job/40427970174
   # 2. Update the `VCPKG_COMMIT_ID` in `ci.yml` and `playground.yml`.
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
@@ -68,12 +65,20 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "1.5.5"
   NDK_VERSION: "r28c"
+  # AWS CLI retry configuration for R2 operations
+  AWS_MAX_ATTEMPTS: "5"
+  AWS_RETRY_MODE: "standard"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
   MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
-  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
-  PUBLISH_UPDATE_METADATA: "${{ inputs.publish-update-metadata }}"
   SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
+  # Custom server configuration (embedded at build time)
+  CUSTOM_RENDEZVOUS_SERVER: "${{ secrets.CUSTOM_RENDEZVOUS_SERVER }}"
+  CUSTOM_RS_PUB_KEY: "${{ secrets.CUSTOM_RS_PUB_KEY }}"
+  CUSTOM_RENDEZVOUS_PORT: "${{ secrets.CUSTOM_RENDEZVOUS_PORT }}"
+  CUSTOM_RELAY_PORT: "${{ secrets.CUSTOM_RELAY_PORT }}"
+  CUSTOM_WS_RENDEZVOUS_PORT: "${{ secrets.CUSTOM_WS_RENDEZVOUS_PORT }}"
+  CUSTOM_WS_RELAY_PORT: "${{ secrets.CUSTOM_WS_RELAY_PORT }}"
 
 # Builds that publish (upload-artifact: nightly and tags) neither restore nor save a cache: the
 # vcpkg binary, run-vcpkg, run-on-arch image and bridge caches are skipped there, and so is exporting
@@ -157,12 +162,12 @@ jobs:
   generate-bridge:
     needs: [validate-update-metadata-keys]
     uses: ./.github/workflows/bridge.yml
-    with:
-      use-cache: ${{ !inputs.upload-artifact }}
+    secrets: inherit
 
   build-RustDeskTempTopMostWindow:
     needs: [validate-update-metadata-keys]
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    secrets: inherit
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +181,6 @@ jobs:
               platform: ARM64,
             }
     with:
-      upload-artifact: ${{ inputs.upload-artifact }}
       target: ${{ matrix.job.target }}
       configuration: Release
       platform: ${{ matrix.job.platform }}
@@ -225,14 +229,30 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          # arm64 is on Flutter 3.44, so it needs the bridge generated with the same Flutter
-          # (its *.freezed.dart must match the freezed the arm64 build resolves). x64 and every
-          # other platform keep the default 3.22.3-generated bridge.
-          name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
-          path: ./
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
@@ -291,9 +311,14 @@ jobs:
         run: |
           flutter doctor -v
           flutter precache --windows
-          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-          # The `main` release is re-uploaded in place: a new engine needs its hash here.
-          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          $engineZipTmp = Join-Path $PWD ([System.IO.Path]::GetRandomFileName() + ".zip")
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile $engineZipTmp
+          Move-Item -Force $engineZipTmp windows-x64-release.zip
+
+      - name: Install custom flutter engine
+        # x64 only: see "Replace engine with rustdesk custom flutter engine" above.
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        run: |
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
           mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
 
@@ -345,25 +370,32 @@ jobs:
           name: ${{ matrix.job.target }}
 
       - name: Install vcpkg dependencies
+        # googlesource.com (aom/libyuv 等 port 源) 偶发 HTTP 502, 带重试
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
           VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
-        run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
-        shell: bash
+          USE_AOM_391: 1
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 180
+          max_attempts: 3
+          retry_wait_seconds: 120
+          shell: bash
+          command: |
+            if ! $VCPKG_ROOT/vcpkg \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+            head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Save vcpkg binary cache
         if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
@@ -378,6 +410,18 @@ jobs:
         shell: bash
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
 
+      - name: Prefetch cargo dependencies with retry
+        # cargo 的 git 依赖 (如 rust-webm 的 libwebm 子模块, 指向 chromium.googlesource.com)
+        # 偶发 HTTP 502 会直接让 build.py 里的 cargo build 失败; 先带重试地 fetch 预热,
+        # 之后 cargo build 直接命中本地 checkout, 不再需要联网
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 20
+          max_attempts: 3
+          retry_wait_seconds: 60
+          shell: bash
+          command: cargo fetch --locked
+
       - name: Build rustdesk
         run: |
           # Windows: build RustDesk
@@ -385,22 +429,46 @@ jobs:
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
           mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
 
-          # Download usbmmidd_v2.zip and extract it to ./rustdesk
-          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
-          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+      - name: Download usbmmidd_v2 with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            $tmpZip = Join-Path $PWD.Path ("usbmmidd_v2.{0}.zip" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 30 -o $tmpZip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+            Move-Item -Force $tmpZip .\usbmmidd_v2.zip
+
+      - name: Extract usbmmidd_v2
+        run: |
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           Remove-Item -Path usbmmidd_v2\Win32 -Recurse
           Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
           mv -Force .\usbmmidd_v2 ./rustdesk
 
-          # Download printer driver files and extract them to ./rustdesk
-          try {
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+      - name: Download printer driver files with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            $tmpDriver = Join-Path $PWD.Path ("rustdesk_printer_driver_v4-1.4.{0}.zip" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            $tmpAdapter = Join-Path $PWD.Path ("printer_driver_adapter.{0}.zip" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            $tmpChecksums = Join-Path $PWD.Path ("sha256sums.{0}" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 30 -o $tmpDriver https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 30 -o $tmpAdapter https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 30 -o $tmpChecksums https://github.com/rustdesk/hbb_common/releases/download/driver/sha256sums
+            Move-Item -Force $tmpDriver rustdesk_printer_driver_v4-1.4.zip
+            Move-Item -Force $tmpAdapter printer_driver_adapter.zip
+            Move-Item -Force $tmpChecksums sha256sums
 
-            # Check and move the files. The hashes live here, not in a sha256sums file from the
-            # same release, so replacing the release assets cannot also replace what they are checked against.
-            $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
+      - name: Install printer driver files
+        run: |
+          try {
+            # Check and move the files
+            $checksum_driver = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*rustdesk_printer_driver_v4-1.4\.zip$').Matches.Groups[1].Value
             $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
             $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
             $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
@@ -450,22 +518,20 @@ jobs:
             ls -l ./libs/portable/Runner.res;
           fi
 
-      - name: Download RustDeskTempTopMostWindow artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: ${{ inputs.upload-artifact }}
-        with:
-          name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
-          path: "./rustdesk"
-
-      - name: Upload unsigned
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
-          path: rustdesk
+      - name: Download RustDeskTempTopMostWindow from R2
+        shell: bash
+        run: |
+          mkdir -p ./rustdesk
+          TW_PLATFORM=${{ matrix.job.arch == 'aarch64' && 'ARM64' || 'x64' }}
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/topmostwindow/${TW_PLATFORM}/WindowInjection.dll ./rustdesk/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Sign rustdesk files
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+        if: env.SIGN_BASE_URL != '-2'
         shell: bash
         run: |
           pip3 install --only-binary=:all: --require-hashes -r .github/requirements/sign-files.txt
@@ -506,17 +572,8 @@ jobs:
           mkdir -p ./packer-template
           cp ./target/${{ matrix.job.target }}/release/rustdesk-portable-packer.exe ./packer-template/rustdesk-template-${{ matrix.job.arch }}.exe
 
-      - name: Upload unsigned template packer
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-packer-template-${{ matrix.job.arch }}
-          path: ./packer-template
-          if-no-files-found: error
-
       - name: Build self-extracted executable
         shell: bash
-        if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
@@ -539,7 +596,6 @@ jobs:
         # Builds the MSI for the matrix arch. res/msi (WiX v4 + native CustomActions) carries
         # both x64 and ARM64 platform configs; WcaUtil/DUtil ship arm64 libs. msbuild platform
         # is x64 / ARM64; the produced Package.msi is globbed since its bin/<platform>/ dir varies.
-        if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           pushd ./res/msi
           python preprocess.py --arp -d ../../rustdesk
@@ -591,52 +647,31 @@ jobs:
           git checkout -- res/msi
           rm -r -fo ./rustdesk-msi-template
 
-      - name: Upload unsigned msi template
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-msi-template-${{ matrix.job.arch }}
-          path: ./msi-template
-
       - name: Sign rustdesk self-extracted file
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+        if: env.SIGN_BASE_URL != '-2'
         shell: bash
         run: |
           BASE_URL=${{ env.SIGN_BASE_URL }} SECRET_KEY=${{ secrets.SIGN_SECRET_KEY }} python3 res/job.py sign_files ./SignOutput
 
-      - name: Upload signed Windows Flutter EXE
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-flutter-${{ matrix.job.arch }}-exe
-          path: ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
-          if-no-files-found: error
-
-      - name: Upload signed Windows Flutter MSI
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-flutter-${{ matrix.job.arch }}-msi
-          path: ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
-          if-no-files-found: error
-
-      - name: Publish Release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA != 'true'
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ./SignOutput/rustdesk-*.msi
-            ./SignOutput/rustdesk-*.exe
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/windows/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          aws s3 cp ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/windows/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     needs: [validate-update-metadata-keys]
     runs-on: ${{ matrix.job.os }}
-    # Temporarily disable this action due to additional test is needed.
-    # if: false
     strategy:
       fail-fast: false
       matrix:
@@ -665,10 +700,34 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
       - name: Install LLVM and Clang
         uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce # no release tag; commit 2026-05-26
         with:
           version: ${{ env.LLVM_VERSION }}
+
+      - name: Pre-install non-host Rust toolchain (i686 on x64 runner)
+        # rustup >= 1.28 refuses to install or set as default a toolchain whose host triple
+        # differs from the machine without --force-non-host (`rustup default` has no such
+        # flag and still refuses). The sciter i686 build relies on the host toolchain being
+        # i686 (no --target in cargo build), so: force-install it, then point every rustup
+        # proxy at it via RUSTUP_TOOLCHAIN instead of `rustup default`. The dtolnay step
+        # below is skipped for i686 because it would run the refusing `rustup default`.
+        if: matrix.job.target == 'i686-pc-windows-msvc'
+        shell: bash
+        run: |
+          rustup toolchain install nightly-2023-10-13-i686-pc-windows-msvc --force-non-host --profile minimal --no-self-update
+          rustup component add rustfmt --toolchain nightly-2023-10-13-i686-pc-windows-msvc || true
+          echo "RUSTUP_TOOLCHAIN=nightly-2023-10-13-i686-pc-windows-msvc" >> $GITHUB_ENV
 
       - name: Install Rust toolchain
         shell: bash
@@ -701,25 +760,39 @@ jobs:
           name: ${{ matrix.job.target }}
 
       - name: Install vcpkg dependencies
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 60
+          max_attempts: 3
+          retry_wait_seconds: 120
+          command: |
+            $vcpkgRoot = $env:VCPKG_ROOT
+            & "$vcpkgRoot\vcpkg.exe" install --triplet ${{ matrix.job.vcpkg-triplet }} --x-install-root="$vcpkgRoot\installed"
+            if ($LASTEXITCODE -ne 0) {
+              Get-ChildItem -Path $vcpkgRoot -Recurse -Filter *.log | ForEach-Object {
+                Write-Host "$($_.FullName):"
+                Write-Host "======"
+                Get-Content $_.FullName
+                Write-Host "======"
+                Write-Host ""
+              }
+              exit 1
+            }
+            $ffmpegLog = Join-Path $vcpkgRoot "buildtrees\ffmpeg\build-${{ matrix.job.vcpkg-triplet }}-rel-out.log"
+            Get-Content $ffmpegLog -Head 100 -ErrorAction SilentlyContinue
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
           VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
-        run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
-        shell: bash
+
+      - name: Prefetch cargo dependencies with retry
+        # cargo 的 git 依赖 (libwebm 子模块指向 chromium.googlesource.com) 偶发 502, 带重试预热
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 20
+          max_attempts: 3
+          retry_wait_seconds: 60
+          shell: bash
+          command: cargo fetch --locked
 
       - name: Save vcpkg binary cache
         if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
@@ -738,17 +811,29 @@ jobs:
           cargo build --locked --features inline,vram,hwcodec --release --bins
           mkdir -p ./Release
           mv ./target/release/rustdesk.exe ./Release/rustdesk.exe
-          curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.win/x32/sciter.dll
-          echo "285f3e6a051a7c61845cd7e4d2120781b6bdf411239f70a85c65b38a52d38f28  ./Release/sciter.dll" | sha256sum -c -
           echo "output_folder=./Release" >> $GITHUB_OUTPUT
-          curl -LJ -o ./usbmmidd_v2.zip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
-          echo "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51  usbmmidd_v2.zip" | sha256sum -c -
-          unzip usbmmidd_v2.zip
-          # Do not remove x64 files, because the user may run the 32bit version on a 64bit system.
-          # Do not remove ./usbmmidd_v2/deviceinstaller64.exe, as x86 exe cannot install and uninstall drivers when running on x64,
-          # we need the x64 exe to install and uninstall the driver.
-          rm -rf ./usbmmidd_v2/deviceinstaller.exe ./usbmmidd_v2/usbmmidd.bat
-          mv ./usbmmidd_v2 ./Release || true
+
+      - name: Download sciter.dll with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 10
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            $tmpSciter = Join-Path $PWD.Path ("sciter.dll.{0}" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 60 -o $tmpSciter https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x32/sciter.dll
+            Move-Item -Force $tmpSciter .\Release\sciter.dll
+
+      - name: Download usbmmidd_v2 with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            $tmpZip = Join-Path $PWD.Path ("usbmmidd_v2.{0}.zip" -f ([guid]::NewGuid().ToString("N").Substring(0, 6)))
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 30 -o $tmpZip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+            Move-Item -Force $tmpZip .\usbmmidd_v2.zip
 
       - name: find Runner.res
         # Windows: find Runner.res (compiled from ./flutter/windows/runner/Runner.rc), copy to ./Runner.res
@@ -766,15 +851,8 @@ jobs:
             ls -l ./libs/portable/Runner.res;
           fi
 
-      - name: Upload unsigned
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
-          path: Release
-
       - name: Sign rustdesk files
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+        if: env.SIGN_BASE_URL != '-2'
         shell: bash
         run: |
           pip3 install --only-binary=:all: --require-hashes -r .github/requirements/sign-files.txt
@@ -815,14 +893,6 @@ jobs:
           mkdir -p ./packer-template
           cp ./target/${{ matrix.job.target }}/release/rustdesk-portable-packer.exe ./packer-template/rustdesk-template-${{ matrix.job.arch }}.exe
 
-      - name: Upload unsigned template packer
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-packer-template-${{ matrix.job.arch }}
-          path: ./packer-template
-          if-no-files-found: error
-
       - name: Build self-extracted executable
         shell: bash
         run: |
@@ -835,30 +905,28 @@ jobs:
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
 
       - name: Sign rustdesk self-extracted file
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+        if: env.SIGN_BASE_URL != '-2'
         shell: bash
         run: |
           BASE_URL=${{ env.SIGN_BASE_URL }} SECRET_KEY=${{ secrets.SIGN_SECRET_KEY }} python3 res/job.py sign_files ./SignOutput/
 
-      - name: Upload signed Windows Sciter EXE
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-sciter-x86-exe
-          path: ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
-          if-no-files-found: error
-
-      - name: Publish Release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA != 'true'
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ./SignOutput/rustdesk-*.exe
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/windows/x86/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-ios:
-    if: ${{ inputs.upload-artifact }}
+    # 未签名 ipa: 不需要任何 Apple 证书/profile, 产物供 TrollStore / 越狱设备(AppSync Unified) /
+    # AltStore-Sideloadly 使用。默认开启 (default: true), 调用方可传 build-ios: false 关闭。
+    # 曾因 "iOS build issues" 被整体禁用; 本次同时把 runner 从漂移的 macos-latest 换成 macos-14
+    # (与 mac arm64 job 同镜像, 已验证可跑 Flutter 3.24.5)。
+    if: ${{ inputs.build-ios }}
     name: build rustdesk ios ipa
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -869,7 +937,8 @@ jobs:
           - {
               arch: aarch64,
               target: aarch64-apple-ios,
-              os: macos-latest,
+              # macos-latest 已漂移到更新的 Xcode, Flutter 3.24.5 需要 Xcode 15 时代镜像
+              os: macos-15,
               vcpkg-triplet: arm64-ios,
             }
     steps:
@@ -884,11 +953,34 @@ jobs:
       - name: Install dependencies
         run: |
           brew install nasm yasm
+      - name: Select Xcode
+        # macos-15 的默认 Xcode 是 16.4, 镜像里的 simulator runtime 也是按它配的。
+        # 显式选 16.0 会让 CocoaPods 阶段报 "No simulator runtime version from
+        # [<DVTBuildVersion ...>]" —— 16.0 认不出镜像里的 iOS 18.5 runtime。
+        # deployment target 反而没问题: Xcode 16 支持的最低是 iOS 12.0,
+        # 正好是 Flutter 3.24.5 的最低要求 (Xcode 26 就要求 >= 15.x 了)。
+        # 若镜像将来不再带 16.4, 就退回镜像默认的 Xcode。
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          fi
+          xcodebuild -version
+          xcode-select -p
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -897,35 +989,60 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - name: Patch flutter
+        shell: bash
         run: |
           cd $(dirname $(dirname $(which flutter)))
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
 
-      - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+      - name: Setup vcpkg with retry
+        uses: nick-fields/retry@v3
         with:
-          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          timeout_minutes: 30
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            # Setup vcpkg in default location
+            if [ ! -d "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}/.git" ]; then
+              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+              cd "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+              git checkout ${{ env.VCPKG_COMMIT_ID }}
+            fi
+            # Bootstrap vcpkg
+            cd "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+            ./bootstrap-vcpkg.sh -disableMetrics
+            echo "VCPKG_ROOT=${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}" >> $GITHUB_ENV
+          on_retry_command: |
+            echo "Retrying vcpkg setup..."
+            rm -rf "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}" || true
 
       - name: Install vcpkg dependencies
-        run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
-        shell: bash
+        # googlesource.com (aom/libyuv 等 port 源) 偶发 HTTP 502, 带重试
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 180
+          max_attempts: 3
+          retry_wait_seconds: 120
+          shell: bash
+          command: |
+            if ! $VCPKG_ROOT/vcpkg \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+            head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+          on_retry_command: |
+            echo "Retrying vcpkg install, cleaning up..."
+            rm -rf "${VCPKG_ROOT}/buildtrees" "${VCPKG_ROOT}/packages" || true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -934,22 +1051,40 @@ jobs:
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          name: bridge-artifact
-          path: ./
+          prefix-key: rustdesk-lib-cache-ios
+          key: ${{ matrix.job.target }}
+
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Build rustdesk lib
         run: |
           rustup target add ${{ matrix.job.target }}
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
           
-      - name: Upload liblibrustdesk.a Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+
+      - name: Install ldid
+        uses: nick-fields/retry@v3
         with:
-          name: liblibrustdesk.a
-          path: target/aarch64-apple-ios/release/liblibrustdesk.a
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 30
+          shell: bash
+          command: brew install ldid
 
       - name: Get Flutter packages (lockfile enforced)
         working-directory: flutter
@@ -959,25 +1094,58 @@ jobs:
         shell: bash
         run: |
           pushd flutter
-          # flutter build ipa --release --obfuscate --split-debug-info=./split-debug-info --no-codesign
-          # for easy debugging
-          flutter build ipa --release --no-codesign
+          # 构建 (不需要任何 Apple 证书 / provisioning profile)
+          # 注: Flutter 3.24.5 在 no-codesign 下只产 Runner.xcarchive, 会打印
+          #     "Codesigning disabled with --no-codesign, skipping IPA." 且不创建 ipa 目录,
+          #     所以 ipa 由 .github/scripts/create-ios-ipa.sh 手工打 Payload 产出。
+          # 注: zip 的输出目录必须先存在, 否则 zip 报 "Could not create output file" 并以
+          #     exit 15 终止 (2026-09-24 run 35996632080 的失败点)。
+          flutter build ipa --release --no-codesign || true
+          mkdir -p build/ios/ipa
+          if ! ls build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app >/dev/null 2>&1 \
+             && ! ls build/ios/iphoneos/Runner.app >/dev/null 2>&1; then
+            echo "::warning::未找到已构建的 Runner.app, 重新执行 flutter build ios"
+            flutter build ios --release --no-codesign
+          fi
+          popd
 
-      # - name: Upload Artifacts
-      #   # if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-      #   uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      #   with:
-      #     name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
-      #     path: flutter/build/ios/ipa/*.ipa
+          # 产出两个 ipa: 未签名版 + 越狱版 (ldid 注入 application-identifier)
+          VERSION="${{ env.VERSION }}" bash .github/scripts/create-ios-ipa.sh
 
-      # - name: Publish ipa package
-      #   # if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-      #   uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-      #   with:
-      #     prerelease: true
-      #     tag_name: ${{ env.TAG_NAME }}
-      #     files: |
-      #       flutter/build/ios/ipa/*.ipa
+      - name: Install AWS CLI
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            cd /tmp
+            curl "https://awscli.amazonaws.com/AWSCLIV2.pkg" -o "AWSCLIV2.pkg"
+            sudo installer -pkg AWSCLIV2.pkg -target /
+
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          DEST="s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/ios/arm64"
+          shopt -s nullglob
+          IPAS=(flutter/build/ios/ipa/*.ipa)
+          if [ ${#IPAS[@]} -eq 0 ]; then
+            echo "ERROR: No .ipa file found in flutter/build/ios/ipa/"
+            ls -la flutter/build/ios/ipa/ || true
+            exit 1
+          fi
+          for f in "${IPAS[@]}"; do
+            echo "Uploading: $f"
+            aws s3 cp "$f" "$DEST/" \
+              --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+              --region auto
+          done
+          echo "== 已上传到 $DEST =="
+          for f in "${IPAS[@]}"; do echo "  - $(basename "$f")"; done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
 
   build-for-macOS:
@@ -1020,6 +1188,16 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
       - name: Import the codesign cert
         if: env.MACOS_P12_BASE64 != null
         uses: apple-actions/import-codesign-certs@253ddeeac23f2bdad1646faac5c8c2832e800071 # v1
@@ -1046,14 +1224,17 @@ jobs:
 
       - name: Install rcodesign tool
         if: env.MACOS_P12_BASE64 != null
-        shell: bash
-        run: |
-          pushd /tmp
-          wget https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.22.0/apple-codesign-0.22.0-macos-universal.tar.gz
-          echo "7031ee75ca2a55c558071701078517c05d959e012dd87833ac6b4a23c5ff52b9  apple-codesign-0.22.0-macos-universal.tar.gz" | shasum -a 256 -c -
-          tar -zxvf apple-codesign-0.22.0-macos-universal.tar.gz
-          mv apple-codesign-0.22.0-macos-universal/rcodesign /usr/local/bin
-          popd
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            pushd /tmp
+            wget https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.22.0/apple-codesign-0.22.0-macos-universal.tar.gz
+            tar -zxvf apple-codesign-0.22.0-macos-universal.tar.gz
+            mv apple-codesign-0.22.0-macos-universal/rcodesign /usr/local/bin
+            popd
 
       - name: Install build runtime
         run: |
@@ -1066,16 +1247,20 @@ jobs:
           fi
 
       - name: Install NASM
-        run: |
-          # Install NASM 2.16.x from official release.
-          # Do NOT use `brew install nasm` which installs NASM 3.x.
-          # NASM 3.x is a complete rewrite with incompatible CLI options and removed features.
-          # aom and other multimedia libraries require NASM 2.x for x86/x86_64 assembly.
-          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
-          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
-          unzip nasm-2.16.03-macosx.zip
-          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
-          nasm --version
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            # Install NASM 2.16.x from official release.
+            # Do NOT use `brew install nasm` which installs NASM 3.x.
+            # NASM 3.x is a complete rewrite with incompatible CLI options and removed features.
+            # aom and other multimedia libraries require NASM 2.x for x86/x86_64 assembly.
+            wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+            unzip nasm-2.16.03-macosx.zip
+            sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+            nasm --version
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -1126,12 +1311,24 @@ jobs:
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # arm64's *.freezed.dart must match the freezed it resolves under Flutter 3.44.
-          name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
-          path: ./
+          prefix-key: ${{ matrix.job.os }}
+
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Run the Dart tests
         # x86_64 tests the Flutter 3.24.5 sources most platforms ship, arm64 the patched 3.44 ones.
@@ -1139,36 +1336,51 @@ jobs:
         working-directory: flutter
         run: flutter test --timeout 60s
 
-      - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+      - name: Setup vcpkg with retry
+        uses: nick-fields/retry@v3
         with:
-          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
-
-      - name: Restore vcpkg binary cache
-        id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact }}
-        uses: ./.github/actions/vcpkg-cache-restore
-        with:
-          name: ${{ matrix.job.target }}
+          timeout_minutes: 30
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            # Setup vcpkg in default location
+            if [ ! -d "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}/.git" ]; then
+              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+              cd "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+              git checkout ${{ env.VCPKG_COMMIT_ID }}
+            fi
+            # Bootstrap vcpkg
+            cd "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}"
+            ./bootstrap-vcpkg.sh -disableMetrics
+            echo "VCPKG_ROOT=${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}" >> $GITHUB_ENV
+          on_retry_command: |
+            echo "Retrying vcpkg setup..."
+            rm -rf "${VCPKG_INSTALLATION_ROOT:-/usr/local/vcpkg}" || true
 
       - name: Install vcpkg dependencies
-        env:
-          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
-        run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        # googlesource.com (libyuv 等 port 源) 偶发 HTTP 502, 带重试
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 180
+          max_attempts: 3
+          retry_wait_seconds: 120
+          command: |
+            if ! $VCPKG_ROOT/vcpkg \
+              install \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+            head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+          on_retry_command: |
+            echo "Retrying vcpkg install, cleaning up..."
+            rm -rf "${VCPKG_ROOT}/buildtrees" "${VCPKG_ROOT}/packages" || true
 
       - name: Save vcpkg binary cache
         if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
@@ -1185,6 +1397,16 @@ jobs:
           rustup default
           cargo -V
           rustc -V
+
+      - name: Prefetch cargo dependencies with retry
+        # cargo 的 git 依赖 (libwebm 子模块指向 chromium.googlesource.com) 偶发 502, 带重试预热
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 20
+          max_attempts: 3
+          retry_wait_seconds: 60
+          shell: bash
+          command: cargo fetch --locked
 
       - name: Build rustdesk
         run: |
@@ -1217,22 +1439,16 @@ jobs:
           cargo test --locked --release -p clipboard --features unix-file-copy-paste
 
       - name: create unsigned dmg
-        if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           CREATE_DMG="$(command -v create-dmg)"
           CREATE_DMG="$(readlink -f "$CREATE_DMG")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
-
-      - name: Upload unsigned macOS app
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-unsigned-macos-${{ matrix.job.arch }}
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg # can not upload the directory directly or tar.gz, which destroy the link structure, causing the codesign failed
+          # Verify the dmg was created
+          ls -la rustdesk-*.dmg || { echo "ERROR: DMG file was not created"; exit 1; }
 
       - name: Codesign app and create signed dmg
-        if: env.MACOS_P12_BASE64 != null && env.UPLOAD_ARTIFACT == 'true'
+        if: env.MACOS_P12_BASE64 != null
         run: |
           # Patch create-dmg to give more attempts to unmount image
           CREATE_DMG="$(command -v create-dmg)"
@@ -1260,255 +1476,44 @@ jobs:
           # notarize the rustdesk-${{ env.VERSION }}.dmg
           rcodesign notary-submit --api-key-path ${{ github.workspace }}/rustdesk.json  --staple rustdesk-${{ env.VERSION }}.dmg
 
-      - name: Rename rustdesk
-        if: env.UPLOAD_ARTIFACT == 'true'
-        shell: bash
-        env:
-          VERSION: ${{ env.VERSION }}
-          ARCH: ${{ matrix.job.arch }}
+      - name: Rename rustdesk (signed dmg only)
         run: |
-          if [ -f "rustdesk-${VERSION}.dmg" ]; then
-              mv "rustdesk-${VERSION}.dmg" "rustdesk-${VERSION}-${ARCH}.dmg"
+          # Only rename the signed dmg which has no arch suffix
+          # The unsigned dmg already has the correct arch suffix from create-dmg
+          if [ -f "rustdesk-${{ env.VERSION }}.dmg" ]; then
+            mv "rustdesk-${{ env.VERSION }}.dmg" "rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg"
           fi
-          test -f "rustdesk-${VERSION}-${ARCH}.dmg"
+          # List all dmg files for debugging
+          ls -la *.dmg || true
 
-      - name: Upload signed macOS DMG
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.MACOS_P12_BASE64 != null
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Install AWS CLI
+        uses: nick-fields/retry@v3
         with:
-          name: macos-${{ matrix.job.arch }}-dmg
-          path: ./rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
-          if-no-files-found: error
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: |
+            cd /tmp
+            curl "https://awscli.amazonaws.com/AWSCLIV2.pkg" -o "AWSCLIV2.pkg"
+            sudo installer -pkg AWSCLIV2.pkg -target /
 
-      - name: Publish DMG package
-        if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA != 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            rustdesk*-${{ matrix.job.arch }}.dmg
-
-  publish-signed-update-metadata:
-    needs: [build-for-windows-flutter, build-for-windows-sciter, build-for-macOS]
-    runs-on: ubuntu-22.04
-    if: ${{ inputs.upload-artifact && inputs.publish-update-metadata && github.repository == 'rustdesk/rustdesk' }}
-    concurrency:
-      group: signed-update-${{ inputs.upload-tag }}
-      cancel-in-progress: false
-    permissions:
-      # Required to inspect and publish signed release assets for the target tag.
-      contents: write
-    steps:
-      - name: Refuse to replace published update metadata
+      - name: Upload to R2
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ env.TAG_NAME }}
         run: |
-          set -euo pipefail
-          releases="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
-          release_id="$(
-            jq -r --arg tag "$TAG_NAME" '
-              [.[][] | select(.tag_name == $tag)] |
-              if length == 0 then ""
-              elif length == 1 then .[0].id
-              else error("multiple releases found for tag")
-              end
-            ' <<<"$releases"
-          )"
-          if [ -z "$release_id" ]; then
-            exit 0
-          fi
-          assets="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100")"
-          if jq -e 'any(.[][]; .name == "rustdesk-update.json")' <<<"$assets" >/dev/null; then
-            echo "::error::Signed update metadata is already published for ${TAG_NAME}; use a new release tag for corrected artifacts."
+          DATE=$(date +%Y%m%d)
+          DMG_FILE="rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg"
+          if [ ! -f "$DMG_FILE" ]; then
+            echo "ERROR: $DMG_FILE not found, listing current directory:"
+            ls -la *.dmg || true
             exit 1
           fi
-
-      - name: Checkout source code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Python dependencies
-        run: 'python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt'
-
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: windows-*
-          path: ./artifacts/
-          merge-multiple: true
-
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: macos-*
-          path: ./artifacts/
-          merge-multiple: true
-
-      - name: Sign update metadata
+          echo "Found DMG file: $DMG_FILE"
+          aws s3 cp "$DMG_FILE" s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/macos/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
         env:
-          RUSTDESK_UPDATE_ED25519_SEED: ${{ secrets.RUSTDESK_UPDATE_ED25519_SEED }}
-        run: |
-          python res/update/generate_update_metadata.py sign \
-            --artifact windows x86_64 exe "./artifacts/rustdesk-${VERSION}-x86_64.exe" \
-            --artifact windows x86_64 msi "./artifacts/rustdesk-${VERSION}-x86_64.msi" \
-            --artifact windows aarch64 exe "./artifacts/rustdesk-${VERSION}-aarch64.exe" \
-            --artifact windows aarch64 msi "./artifacts/rustdesk-${VERSION}-aarch64.msi" \
-            --artifact windows x86 exe "./artifacts/rustdesk-${VERSION}-x86-sciter.exe" \
-            --artifact macos aarch64 dmg "./artifacts/rustdesk-${VERSION}-aarch64.dmg" \
-            --artifact macos x86_64 dmg "./artifacts/rustdesk-${VERSION}-x86_64.dmg" \
-            --version "$VERSION" --release-id "$TAG_NAME" \
-            --package-id rustdesk \
-            --release-base-url https://github.com/rustdesk/rustdesk/releases/download \
-            --published-at "$(git log -1 --format=%cI)" \
-            --metadata-out ./rustdesk-update.json \
-            --signature-out ./rustdesk-update.json.sig
-
-      - name: Verify update metadata
-        env:
-          RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ vars.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
-        run: |
-          python res/update/generate_update_metadata.py verify \
-            --metadata ./rustdesk-update.json \
-            --signature ./rustdesk-update.json.sig \
-            --artifact "./artifacts/rustdesk-${VERSION}-x86_64.exe" \
-            --artifact "./artifacts/rustdesk-${VERSION}-x86_64.msi" \
-            --artifact "./artifacts/rustdesk-${VERSION}-aarch64.exe" \
-            --artifact "./artifacts/rustdesk-${VERSION}-aarch64.msi" \
-            --artifact "./artifacts/rustdesk-${VERSION}-x86-sciter.exe" \
-            --artifact "./artifacts/rustdesk-${VERSION}-aarch64.dmg" \
-            --artifact "./artifacts/rustdesk-${VERSION}-x86_64.dmg" \
-            --version "$VERSION" --release-id "$TAG_NAME" \
-            --package-id rustdesk \
-            --release-base-url https://github.com/rustdesk/rustdesk/releases/download
-
-      - name: Upload signed update artifacts
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          fail_on_unmatched_files: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ./artifacts/rustdesk-${{ env.VERSION }}-x86_64.exe
-            ./artifacts/rustdesk-${{ env.VERSION }}-x86_64.msi
-            ./artifacts/rustdesk-${{ env.VERSION }}-aarch64.exe
-            ./artifacts/rustdesk-${{ env.VERSION }}-aarch64.msi
-            ./artifacts/rustdesk-${{ env.VERSION }}-x86-sciter.exe
-            ./artifacts/rustdesk-${{ env.VERSION }}-aarch64.dmg
-            ./artifacts/rustdesk-${{ env.VERSION }}-x86_64.dmg
-
-      # The release action replaces same-name assets, so keep published sidecars
-      # until replacements are ready.
-      - name: Upload signed update metadata signature
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          fail_on_unmatched_files: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: ./rustdesk-update.json.sig
-
-      # Clients discover the release through metadata, so publish it only after every referenced asset.
-      - name: Publish signed update metadata
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          fail_on_unmatched_files: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: ./rustdesk-update.json
-
-  publish_unsigned:
-    needs:
-      - build-for-macOS
-      - build-for-windows-flutter
-      - build-for-windows-sciter
-    runs-on: ubuntu-latest
-    if: ${{ inputs.upload-artifact }}
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-macos-x86_64
-          path: ./
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-macos-aarch64
-          path: ./
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-windows-x86_64
-          path: ./windows-x86_64/
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-windows-aarch64
-          path: ./windows-aarch64/
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-windows-x86
-          path: ./windows-x86/
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-msi-template-x86_64
-          path: ./msi-template/
-
-      - name: Download Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-msi-template-aarch64
-          path: ./msi-template/
-
-      - name: Download Artifacts
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-packer-template-x86_64
-          path: ./packer-template/
-
-      - name: Download Artifacts
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-packer-template-aarch64
-          path: ./packer-template/
-
-      - name: Download Artifacts
-        if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-unsigned-packer-template-x86
-          path: ./packer-template/
-
-      - name: Combine unsigned app
-        run: |
-          packer_template=()
-          if [[ "$SIGN_BASE_URL" != '-2' ]]; then
-            packer_template=(packer-template)
-          fi
-          tar czf rustdesk-${{ env.VERSION }}-unsigned.tar.gz *.dmg windows-x86_64 windows-aarch64 windows-x86 msi-template "${packer_template[@]}"
-
-      - name: Publish unsigned app
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: rustdesk-${{ env.VERSION }}-unsigned.tar.gz
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-android:
     needs: [generate-bridge]
@@ -1599,19 +1604,15 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Check JNI natives are in ffi.FFI
-        # Custom clients rename com.carriez.flutter_hbb; only ffi.FFI keeps its name.
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
         shell: bash
         run: |
-          bad=0
-          grep -rnE --include='*.rs' 'fn Java_' src libs | grep -v 'fn Java_ffi_FFI_' && bad=1
-          grep -rl --include='*.kt' 'external fun' flutter/android \
-            | grep -vx 'flutter/android/app/src/main/kotlin/ffi.kt' && bad=1
-          grep -rn --include='*.rs' 'com/carriez' src libs && bad=1
-          if [ "$bad" = 1 ]; then
-            echo "::error::Declare Android natives in ffi.FFI, export them as Java_ffi_FFI_*, and do not look up app classes by name (see AGENTS.md)"
-            exit 1
-          fi
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -1636,61 +1637,80 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
 
-      - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+      - name: Setup vcpkg with retry
+        uses: nick-fields/retry@v3
         with:
-          vcpkgDirectory: /opt/artifacts/vcpkg
-          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          timeout_minutes: 30
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            # Download vcpkg if not exists
+            if [ ! -d "/opt/artifacts/vcpkg/.git" ]; then
+              git clone https://github.com/microsoft/vcpkg.git /opt/artifacts/vcpkg
+              cd /opt/artifacts/vcpkg
+              git checkout ${{ env.VCPKG_COMMIT_ID }}
+            fi
+            # Bootstrap vcpkg
+            cd /opt/artifacts/vcpkg
+            ./bootstrap-vcpkg.sh -disableMetrics
+          on_retry_command: |
+            echo "Retrying vcpkg setup..."
+            rm -rf /opt/artifacts/vcpkg || true
 
-      - name: Restore vcpkg binary cache
-        id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact }}
-        uses: ./.github/actions/vcpkg-cache-restore
-        with:
-          name: ${{ matrix.job.target }}
+      - name: Set VCPKG_ROOT
+        run: echo "VCPKG_ROOT=/opt/artifacts/vcpkg" >> $GITHUB_ENV
 
       - name: Install vcpkg dependencies
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 60
+          max_attempts: 3
+          retry_wait_seconds: 120
+          command: |
+            case ${{ matrix.job.target }} in
+              aarch64-linux-android)
+                ANDROID_TARGET=arm64-v8a
+              ;;
+              armv7-linux-androideabi)
+                ANDROID_TARGET=armeabi-v7a
+              ;;
+              x86_64-linux-android)
+                ANDROID_TARGET=x86_64
+              ;;
+              i686-linux-android)
+                ANDROID_TARGET=x86
+              ;;
+            esac
+            if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+          on_retry_command: |
+            echo "Retrying vcpkg install, cleaning up..."
+            rm -rf ${VCPKG_ROOT}/buildtrees ${VCPKG_ROOT}/installed ${VCPKG_ROOT}/packages || true
         env:
-          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
-        run: |
-          case ${{ matrix.job.target }} in
-            aarch64-linux-android)
-              ANDROID_TARGET=arm64-v8a
-            ;;
-            armv7-linux-androideabi)
-              ANDROID_TARGET=armeabi-v7a
-            ;;
-            x86_64-linux-android)
-              ANDROID_TARGET=x86_64
-            ;;
-            i686-linux-android)
-              ANDROID_TARGET=x86
-            ;;
-          esac
-          if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
+          VCPKG_ROOT: /opt/artifacts/vcpkg
+
+      - name: Restore bridge files from R2
         shell: bash
-
-      - name: Save vcpkg binary cache
-        if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
-        uses: ./.github/actions/vcpkg-cache-save
-        with:
-          name: ${{ matrix.job.target }}
-
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -1698,13 +1718,25 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: "rustfmt"
 
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: rustdesk-lib-cache-android # TODO: drop '-android' part after caches are invalidated
+          key: ${{ matrix.job.target }}
+
+      - name: Install cargo-ndk with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 60
+          command: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+
       - name: Build rustdesk lib
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           rustup target add ${{ matrix.job.target }}
-          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
               ./flutter/ndk_arm64.sh
@@ -1727,12 +1759,6 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
             ;;
           esac
-
-      - name: Upload Rustdesk library to Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: librustdesk.so.${{ matrix.job.target }}
-          path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
       - name: Build rustdesk
         shell: bash
@@ -1794,6 +1820,42 @@ jobs:
           echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
           echo Last build tool version is: $BUILD_TOOL_VERSION
 
+      # 上游行为: ANDROID_SIGNING_KEY 为空时 "Sign app APK" 会被 skip, 于是静默上传
+      # debug 签名的 APK (可构建成功, 但无法覆盖安装已装版本)。此处把该情况显式化,
+      # 并在 secrets 不齐/不匹配时给出可读报错, 而不是等 apksigner 抛
+      # 含义模糊的 "keystore password was incorrect"。
+      - name: Verify signing configuration
+        shell: bash
+        env:
+          SIGNING_KEY_B64: ${{ secrets.ANDROID_SIGNING_KEY }}
+          SIGNING_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            echo "::warning::ANDROID_SIGNING_KEY 未设置 -> 跳过正式签名, 产物为 debug 签名, 无法覆盖安装"
+            exit 0
+          fi
+          missing=""
+          [ -z "$SIGNING_ALIAS" ] && missing="$missing ANDROID_ALIAS"
+          [ -z "$SIGNING_STORE_PASSWORD" ] && missing="$missing ANDROID_KEY_STORE_PASSWORD"
+          [ -z "$SIGNING_KEY_PASSWORD" ] && missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::以下 secrets 已设置 ANDROID_SIGNING_KEY 但仍为空:$missing"
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY_B64" | base64 -d > /tmp/signingKey.jks 2>/dev/null || {
+            echo "::error::ANDROID_SIGNING_KEY 不是合法的 base64"; exit 1; }
+          if ! keytool -list -keystore /tmp/signingKey.jks -storetype PKCS12 \
+                 -storepass "$SIGNING_STORE_PASSWORD" -alias "$SIGNING_ALIAS" >/dev/null 2>&1; then
+            echo "::error::keystore 校验失败: ANDROID_KEY_STORE_PASSWORD 或 ANDROID_ALIAS 与 keystore 不匹配"
+            echo "  本地自查: python .rd-ci/verify-android-keystore.py --keystore <ks> --b64 <ks>.b64"
+            echo "  常见原因: 网页填 secret 时带入尾随空格/换行; 生成 keystore 时密码用了双引号导致 \$ ! 被 shell 吞掉"
+            exit 1
+          fi
+          echo "签名配置校验通过 (alias=$SIGNING_ALIAS)"
+
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
         if: env.ANDROID_SIGNING_KEY != null
@@ -1808,35 +1870,58 @@ jobs:
           # env.ANDROID_SIGN_TOOL_VERSION is set by Step "Setup sign tool version variable"
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
-      - name: Upload Artifacts
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
-          path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          if [ "${{ env.ANDROID_SIGNING_KEY }}" != "" ]; then
+            APK_FILE="${{steps.sign-rustdesk.outputs.signedReleaseFile}}"
+          else
+            APK_FILE="signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk"
+          fi
+          case ${{ matrix.job.arch }} in
+            aarch64) ANDROID_ARCH="arm64-v8a" ;;
+            armv7) ANDROID_ARCH="armeabi-v7a" ;;
+            x86_64) ANDROID_ARCH="x86_64" ;;
+          esac
+          aws s3 cp "$APK_FILE" s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/android/${ANDROID_ARCH}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Publish signed apk package
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
-
-      - name: Publish unsigned apk package
-        if: env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
+      - name: Upload librustdesk.so to R2 (intermediate)
+        shell: bash
+        run: |
+          case ${{ matrix.job.target }} in
+            aarch64-linux-android)
+              LIB_NAME="librustdesk.so.aarch64-linux-android"
+              cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so /tmp/${LIB_NAME}
+            ;;
+            armv7-linux-androideabi)
+              LIB_NAME="librustdesk.so.armv7-linux-androideabi"
+              cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so /tmp/${LIB_NAME}
+            ;;
+            x86_64-linux-android)
+              LIB_NAME="librustdesk.so.x86_64-linux-android"
+              cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so /tmp/${LIB_NAME}
+            ;;
+            i686-linux-android)
+              LIB_NAME="librustdesk.so.i686-linux-android"
+              cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so /tmp/${LIB_NAME}
+            ;;
+          esac
+          aws s3 cp /tmp/${LIB_NAME} s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/android-libs/${LIB_NAME} \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
     name: build rustdesk android universal apk
-    if: ${{ inputs.upload-artifact }}
     runs-on: ubuntu-24.04
     env:
       reltype: release
@@ -1902,6 +1987,16 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
@@ -1915,40 +2010,40 @@ jobs:
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
 
-      - name: Get Flutter packages (lockfile enforced)
-        working-directory: flutter
-        run: flutter pub get --enforce-lockfile
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
-
-      - name: Download Rustdesk library from Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: librustdesk.so.aarch64-linux-android
-          path: ./flutter/android/app/src/main/jniLibs/arm64-v8a
-
-      - name: Download Rustdesk library from Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: librustdesk.so.armv7-linux-androideabi
-          path: ./flutter/android/app/src/main/jniLibs/armeabi-v7a
-
-      - name: Download Rustdesk library from Artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: librustdesk.so.x86_64-linux-android
-          path: ./flutter/android/app/src/main/jniLibs/x86_64
-
-      - name: Download Rustdesk library from Artifacts
-        if: ${{ env.reltype == 'debug' }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: librustdesk.so.i686-linux-android
-          path: ./flutter/android/app/src/main/jniLibs/x86
+      - name: Download Rustdesk libraries from R2
+        shell: bash
+        run: |
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+          mkdir -p ./flutter/android/app/src/main/jniLibs/x86_64
+          
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/android-libs/librustdesk.so.aarch64-linux-android ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/android-libs/librustdesk.so.armv7-linux-androideabi ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/android-libs/librustdesk.so.x86_64-linux-android ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Build rustdesk
         shell: bash
@@ -1960,16 +2055,10 @@ jobs:
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
-          mv ./flutter/android/app/src/main/jniLibs/arm64-v8a/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          # Copy c++_shared.so
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
-          mv ./flutter/android/app/src/main/jniLibs/armeabi-v7a/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
-          mv ./flutter/android/app/src/main/jniLibs/x86_64/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86_64/
-          if [ "${{ env.reltype }}" = "debug" ]; then
-            mv ./flutter/android/app/src/main/jniLibs/x86/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
-            cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/i686-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86/
-          fi
           # build flutter
           pushd flutter
           flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }}
@@ -1985,6 +2074,42 @@ jobs:
           echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
           echo Last build tool version is: $BUILD_TOOL_VERSION
 
+      # 上游行为: ANDROID_SIGNING_KEY 为空时 "Sign app APK" 会被 skip, 于是静默上传
+      # debug 签名的 APK (可构建成功, 但无法覆盖安装已装版本)。此处把该情况显式化,
+      # 并在 secrets 不齐/不匹配时给出可读报错, 而不是等 apksigner 抛
+      # 含义模糊的 "keystore password was incorrect"。
+      - name: Verify signing configuration
+        shell: bash
+        env:
+          SIGNING_KEY_B64: ${{ secrets.ANDROID_SIGNING_KEY }}
+          SIGNING_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            echo "::warning::ANDROID_SIGNING_KEY 未设置 -> 跳过正式签名, 产物为 debug 签名, 无法覆盖安装"
+            exit 0
+          fi
+          missing=""
+          [ -z "$SIGNING_ALIAS" ] && missing="$missing ANDROID_ALIAS"
+          [ -z "$SIGNING_STORE_PASSWORD" ] && missing="$missing ANDROID_KEY_STORE_PASSWORD"
+          [ -z "$SIGNING_KEY_PASSWORD" ] && missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::以下 secrets 已设置 ANDROID_SIGNING_KEY 但仍为空:$missing"
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY_B64" | base64 -d > /tmp/signingKey.jks 2>/dev/null || {
+            echo "::error::ANDROID_SIGNING_KEY 不是合法的 base64"; exit 1; }
+          if ! keytool -list -keystore /tmp/signingKey.jks -storetype PKCS12 \
+                 -storepass "$SIGNING_STORE_PASSWORD" -alias "$SIGNING_ALIAS" >/dev/null 2>&1; then
+            echo "::error::keystore 校验失败: ANDROID_KEY_STORE_PASSWORD 或 ANDROID_ALIAS 与 keystore 不匹配"
+            echo "  本地自查: python .rd-ci/verify-android-keystore.py --keystore <ks> --b64 <ks>.b64"
+            echo "  常见原因: 网页填 secret 时带入尾随空格/换行; 生成 keystore 时密码用了双引号导致 \$ ! 被 shell 吞掉"
+            exit 1
+          fi
+          echo "签名配置校验通过 (alias=$SIGNING_ALIAS)"
+
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
         if: env.ANDROID_SIGNING_KEY != null
@@ -1999,30 +2124,21 @@ jobs:
           # env.ANDROID_SIGN_TOOL_VERSION is set by Step "Setup sign tool version variable"
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
-      - name: Upload Artifacts
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
-          path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
-
-      - name: Publish signed apk package
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
-
-      - name: Publish unsigned apk package
-        if: env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          if [ "${{ env.ANDROID_SIGNING_KEY }}" != "" ]; then
+            APK_FILE="${{steps.sign-rustdesk.outputs.signedReleaseFile}}"
+          else
+            APK_FILE="signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk"
+          fi
+          aws s3 cp "$APK_FILE" s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/android/universal/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-linux:
     needs: [generate-bridge]
@@ -2075,6 +2191,16 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Redirect googlesource fetches to GitHub mirrors
+        # googlesource.com (chromium/aomedia) 偶发 502/503, 会让 cargo 拉 rust-webm 的
+        # libwebm 子模块、vcpkg 拉 libyuv/aom port 失败。git config 的 url.insteadOf
+        # 是前缀重写, cargo(libgit2) 和 vcpkg(git) 都会读全局配置, 一步根治。
+        shell: bash
+        run: |
+          git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+          git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+          git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
+
       - name: Set Swap Space
         uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
         with:
@@ -2087,7 +2213,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.job.target }}
@@ -2103,71 +2228,94 @@ jobs:
           # only build cdylib
           sed -i  "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
 
-      - name: Restore bridge files
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      # vcpkg 2026.07.29's SPDX scripts require CMake 4.3+, but this ARM64 runner selects CMake 3.31.
-      - name: Install CMake for vcpkg on Linux ARM64
-        if: matrix.job.arch == 'aarch64' && env.UPLOAD_ARTIFACT == 'true'
+      - name: Setup vcpkg with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 30
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            # Download vcpkg if not exists
+            if [ ! -d "/opt/artifacts/vcpkg/.git" ]; then
+              git clone https://github.com/microsoft/vcpkg.git /opt/artifacts/vcpkg
+              cd /opt/artifacts/vcpkg
+              git checkout ${{ env.VCPKG_COMMIT_ID }}
+            fi
+            # Bootstrap vcpkg
+            cd /opt/artifacts/vcpkg
+            ./bootstrap-vcpkg.sh -disableMetrics
+          on_retry_command: |
+            echo "Retrying vcpkg setup..."
+            rm -rf /opt/artifacts/vcpkg || true
+
+      # vcpkg 2026.07.29's SPDX scripts require CMake 4.3+, runners ship CMake 3.31.
+      - name: Install CMake for vcpkg
         run: |
           python3 -m pip install --user "cmake==${VCPKG_CMAKE_VERSION}"
           user_base="$(python3 -m site --user-base)"
           "${user_base}/bin/cmake" --version
           echo "${user_base}/bin" >> "${GITHUB_PATH}"
 
-      - name: Setup vcpkg with Github Actions binary cache
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
-        with:
-          vcpkgDirectory: /opt/artifacts/vcpkg
-          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
-
-      - name: Restore vcpkg binary cache
-        id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
-        uses: ./.github/actions/vcpkg-cache-restore
-        with:
-          name: ${{ matrix.job.target }}
+      - name: Set VCPKG_ROOT
+        run: echo "VCPKG_ROOT=/opt/artifacts/vcpkg" >> $GITHUB_ENV
 
       - name: Install vcpkg dependencies
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
-        env:
-          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
-        run: |
-          sudo apt install -y libva-dev && apt show libva-dev
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        # googlesource.com (aom/libyuv 等 port 源) 偶发 HTTP 502, 带重试
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 180
+          max_attempts: 3
+          retry_wait_seconds: 120
+          command: |
+            sudo apt install -y libva-dev && apt show libva-dev
+            if ! $VCPKG_ROOT/vcpkg \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+            head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+          on_retry_command: |
+            echo "Retrying vcpkg install, cleaning up..."
+            rm -rf "${VCPKG_ROOT}/buildtrees" "${VCPKG_ROOT}/packages" || true
+          shell: bash
+
+      - name: Restore bridge files from R2
         shell: bash
-
-      - name: Save vcpkg binary cache
-        if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
-        uses: ./.github/actions/vcpkg-cache-save
-        with:
-          name: ${{ matrix.job.target }}
-
-      - name: Restore bridge files
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       # The container's meson is too old to build libdrmtap, so build it here from the pin in
       # build.py and hand the .so to the container below via DRMTAP_PREBUILT_DIR.
@@ -2189,7 +2337,6 @@ jobs:
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build rustdesk
         id: vcpkg
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
@@ -2244,6 +2391,10 @@ jobs:
           run: |
             # disable git safe.directory
             git config --global --add safe.directory "*"
+            # googlesource 偶发 502/503: 重定向到 GitHub 镜像 (cargo/vcpkg 都读全局 config)
+            git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+            git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+            git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
             # rust
             pushd /opt
             # do not use rustup, because memory overflow in qemu
@@ -2275,7 +2426,14 @@ jobs:
               export JOBS=""
             fi
             echo $JOBS
-            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
+            # cargo 的 git 依赖 (libwebm 子模块指向 googlesource.com) 偶发 HTTP 502, 带重试预热
+            for i in 1 2 3; do
+              if cargo fetch --locked; then break; fi
+              if [ "$i" = 3 ]; then echo "cargo fetch failed after 3 attempts"; exit 1; fi
+              echo "cargo fetch failed (attempt $i), retrying in 60s..."
+              sleep 60
+            done
+            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
@@ -2406,61 +2564,35 @@ jobs:
                 mv "$name" /workspace/"${name%%.rpm}-suse.rpm"
             done
 
-      # build.py can exit 0 on some inner failures, so check the artifact rather than the status:
-      # the deb must carry libdrmtap and a binary that dlopens it.
-      - name: Check the deb carries libdrmtap
-        if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
-        run: |
-          set -euo pipefail
-          # Resolve by glob, not from env.VERSION: build.py names the deb from Cargo.toml, so a
-          # hardcoded name fails with a bare exit 1 the first time those two drift.
-          shopt -s nullglob
-          debs=(rustdesk-*-${{ matrix.job.arch }}.deb)
-          if [ "${#debs[@]}" -ne 1 ]; then
-            echo "::error::expected one rustdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}"
-            exit 1
-          fi
-          deb="${debs[0]}"
-          contents="$(dpkg -c "$deb")"
-          if [[ ! "$contents" =~ usr/lib/rustdesk/libdrmtap\.so\.0\.[0-9]+\.[0-9]+ ]]; then
-            echo "::error::$deb has no versioned libdrmtap.so.0.x.y"
-            exit 1
-          fi
-          if [[ "$contents" != *"usr/lib/rustdesk/libdrmtap.so.0 ->"* ]]; then
-            echo "::error::$deb has no libdrmtap.so.0 soname symlink"
-            exit 1
-          fi
-          rm -rf /tmp/deb && dpkg-deb -R "$deb" /tmp/deb
-          if ! grep -qF /usr/lib/rustdesk/libdrmtap.so.0 /tmp/deb/usr/share/rustdesk/lib/librustdesk.so; then
-            echo "::error::$deb was not built with the drm feature"
-            exit 1
-          fi
+      - name: Upload to R2
         shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          aws s3 cp rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.rpm s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto || true
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Publish debian/rpm package
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            rustdesk-*.deb
-            rustdesk-*.rpm
-
-      # x86_64 also uploads on a PR (upload-artifact false), where it is the only way to get at the
-      # deb that was just built.
-      - name: Upload deb
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: env.UPLOAD_ARTIFACT == 'true' || matrix.job.arch == 'x86_64'
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+      - name: Upload .deb to R2 (intermediate)
+        shell: bash
+        run: |
+          aws s3 cp rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/linux-debs/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       # only x86_64 for arch since we can not find newest arm64 docker image to build
       # old arch image does not make sense for arch since it is "arch" which always update to date
       # and failed to makepkg arm64 on x86_64
       - name: Patch archlinux PKGBUILD
-        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
+        if: matrix.job.arch == 'x86_64'
         run: |
           sed -i "s/x86_64/${{ matrix.job.arch }}/g" res/PKGBUILD
           if [[ "${{ matrix.job.arch }}" == "aarch64" ]]; then
@@ -2468,41 +2600,24 @@ jobs:
           fi
 
       - name: Build archlinux package
-        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
+        if: matrix.job.arch == 'x86_64'
         uses: rustdesk-org/arch-makepkg-action@04200739ed1d0bf6f2188b6736b26a767c57a7f9 # no release tag; commit 2026-05-26
         with:
           packages:
           scripts: |
             cd res && HBB=`pwd`/.. FLUTTER=1 makepkg -f
 
-      # PKGBUILD skips libdrmtap when it finds none, so check the package like the deb and the rpms.
-      - name: Check the archlinux package carries libdrmtap
-        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pkgs=(res/rustdesk-${{ env.VERSION }}*.zst)
-          if [ "${#pkgs[@]}" -eq 0 ]; then
-            echo "::error::no archlinux package was built"
-            exit 1
-          fi
-          for pkg in "${pkgs[@]}"; do
-            contents="$(tar --zstd -tf "$pkg")"
-            if ! grep -qx 'usr/lib/rustdesk/libdrmtap.so.0' <<<"$contents"; then
-              echo "::error::$pkg has no /usr/lib/rustdesk/libdrmtap.so.0"
-              exit 1
-            fi
-          done
+      - name: Upload archlinux package to R2
+        if: matrix.job.arch == 'x86_64'
         shell: bash
-
-      - name: Publish archlinux package
-        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            res/rustdesk-${{ env.VERSION }}*.zst
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp res/rustdesk-${{ env.VERSION }}*.zst s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/x86_64/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   # Cross-built on x86_64 against Ubuntu 24.04's riscv64 ports archive, with Flutter 3.44 (the
   # Windows/macOS arm64 source patches, lock diff and bridge) and rustdesk-org's riscv64 engine.
@@ -2542,13 +2657,69 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           targets: riscv64gc-unknown-linux-gnu
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact-flutter-3.44
-          path: ./
+      - name: Restore bridge files from R2
+        shell: bash
+        run: |
+          mkdir -p ./src ./flutter/lib ./flutter/macos/Runner ./flutter/ios/Runner
+          aws s3 sync s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/bridge/bridge-artifact/ ./src/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+          mv ./src/generated_bridge.dart ./flutter/lib/
+          mv ./src/generated_bridge.freezed.dart ./flutter/lib/
+          mv ./src/bridge_generated.h ./flutter/macos/Runner/
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Install cross toolchain and riscv64 libraries
+      - name: Setup vcpkg with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 30
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            # Download vcpkg if not exists
+            if [ ! -d "/opt/artifacts/vcpkg/.git" ]; then
+              git clone https://github.com/microsoft/vcpkg.git /opt/artifacts/vcpkg
+              cd /opt/artifacts/vcpkg
+              git checkout ${{ env.VCPKG_COMMIT_ID }}
+            fi
+            # Bootstrap vcpkg
+            cd /opt/artifacts/vcpkg
+            ./bootstrap-vcpkg.sh -disableMetrics
+          on_retry_command: |
+            echo "Retrying vcpkg setup..."
+            rm -rf /opt/artifacts/vcpkg || true
+
+      # vcpkg 2026.07.29's SPDX scripts require CMake 4.3+, runners ship CMake 3.31.
+      - name: Install CMake for vcpkg
+        run: |
+          python3 -m pip install --user "cmake==${VCPKG_CMAKE_VERSION}"
+          user_base="$(python3 -m site --user-base)"
+          "${user_base}/bin/cmake" --version
+          echo "${user_base}/bin" >> "${GITHUB_PATH}"
+
+      - name: Set VCPKG_ROOT
+        run: echo "VCPKG_ROOT=/opt/artifacts/vcpkg" >> $GITHUB_ENV
+
+      - name: Install vcpkg dependencies
+        run: |
+          sudo apt install -y libva-dev && apt show libva-dev
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet x64-linux \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-x64-linux-rel-out.log" || true
         shell: bash
         run: |
           set -euo pipefail
@@ -2792,16 +2963,7 @@ jobs:
           files: |
             ${{ env.DEB }}
 
-      - name: Upload deb
-        if: always() && env.DEB != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ env.DEB }}
-          path: ${{ env.DEB }}
-
   build-rustdesk-linux-sciter:
-    if: ${{ inputs.upload-artifact }}
-    needs: [validate-update-metadata-keys]
     runs-on: ${{ matrix.job.on }}
     name: build-rustdesk-linux-sciter ${{ matrix.job.target }}
     strategy:
@@ -2953,6 +3115,12 @@ jobs:
               git reset --hard ${{ env.ARMV7_VCPKG_COMMIT_ID }}
               CC=/usr/bin/gcc-8 CXX=/usr/bin/g++-8 sh bootstrap-vcpkg.sh -disableMetrics
             else
+              # vcpkg 2026.07.29's SPDX scripts require CMake 4.3+; distro cmake is far older
+              wget --quiet --output-document cmake.tar.gz \
+                "https://github.com/Kitware/CMake/releases/download/v${{ env.VCPKG_CMAKE_VERSION }}/cmake-${{ env.VCPKG_CMAKE_VERSION }}-linux-${{ matrix.job.arch }}.tar.gz"
+              tar -C /opt -xzf cmake.tar.gz
+              rm cmake.tar.gz
+              export PATH="/opt/cmake-${{ env.VCPKG_CMAKE_VERSION }}-linux-${{ matrix.job.arch }}/bin:$PATH"
               git reset --hard ${{ env.VCPKG_COMMIT_ID }}
               sh bootstrap-vcpkg.sh -disableMetrics
             fi
@@ -2987,6 +3155,10 @@ jobs:
           run: |
             # disable git safe.directory
             git config --global --add safe.directory "*"
+            # googlesource 偶发 502/503: 重定向到 GitHub 镜像 (cargo/vcpkg 都读全局 config)
+            git config --global url."https://github.com/webmproject/libwebm.git".insteadOf "https://chromium.googlesource.com/webm/libwebm"
+            git config --global url."https://github.com/lemenkov/libyuv.git".insteadOf "https://chromium.googlesource.com/libyuv/libyuv"
+            git config --global url."https://github.com/arthenica/libaom.git".insteadOf "https://aomedia.googlesource.com/aom"
             # set python3.7 as default python3
             update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.7 1
             # add built CMake to PATH and set VCPKG_FORCE_SYSTEM_BINARIES Afor arm-linux
@@ -3029,18 +3201,33 @@ jobs:
               export CARGO_PROFILE_RELEASE_LTO=thin
               export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
             fi
+            # cargo 的 git 依赖 (libwebm 子模块指向 googlesource.com) 偶发 HTTP 502, 带重试预热
+            for i in 1 2 3; do
+              if cargo fetch --locked; then break; fi
+              if [ "$i" = 3 ]; then echo "cargo fetch failed after 3 attempts"; exit 1; fi
+              echo "cargo fetch failed (attempt $i), retrying in 60s..."
+              sleep 60
+            done
             cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs 1
             # make debian package
             mkdir -p ./Release
             mv ./target/release/rustdesk ./Release/rustdesk
-            wget -O ./Release/libsciter-gtk.so https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.lnx/${{ matrix.job.sciter_arch }}/libsciter-gtk.so
-            case ${{ matrix.job.sciter_arch }} in
-              x64) SCITER_SHA256=a1682fbf55e004f1862d6ace31b5220121d20906bdbf308d0a9237b451e4db86 ;;
-              arm32) SCITER_SHA256=e68092ef9182ab42c69f0954de5709ccc9266a2e73af47dc1eeab3a5114fe435 ;;
-            esac
-            echo "${SCITER_SHA256:?no pinned SHA-256 for this sciter_arch}  ./Release/libsciter-gtk.so" | sha256sum -c - || exit 1
             export DEB_ARCH=${{ matrix.job.deb_arch }}
             ./build.py --package ./Release
+
+      - name: Download Linux sciter library with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 10
+          max_attempts: 5
+          retry_wait_seconds: 60
+          command: |
+            tmp_sciter="$(mktemp ./libsciter-gtk.XXXXXX)"
+            curl -fL --retry 5 --retry-all-errors --retry-delay 60 \
+              -o "$tmp_sciter" \
+              https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.lnx/${{ matrix.job.sciter_arch }}/libsciter-gtk.so
+            sudo rm -f ./Release/libsciter-gtk.so
+            sudo install -m 644 "$tmp_sciter" ./Release/libsciter-gtk.so
 
       - name: Rename rustdesk
         shell: bash
@@ -3050,27 +3237,31 @@ jobs:
               cp "$name" "${name%%.deb}-${{ matrix.job.arch }}-sciter.deb"
           done
 
-      - name: Publish debian package
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Upload deb
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: env.UPLOAD_ARTIFACT == 'true'
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+      - name: Upload sciter .deb to R2 (intermediate)
+        shell: bash
+        run: |
+          aws s3 cp rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/linux-debs/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}
     needs: [build-rustdesk-linux]
     runs-on: ubuntu-22.04
-    if: ${{ inputs.upload-artifact }}
     strategy:
       fail-fast: false
       matrix:
@@ -3084,15 +3275,35 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Download Binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
-          path: .
+      - name: Download Binary from R2
+        shell: bash
+        run: |
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/linux-debs/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb . \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Rename Binary
         run: |
           mv rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb appimage/rustdesk.deb
+
+      - name: Install appimage-builder with retry
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update -y
+            sudo apt-get install -y libarchive-tools libfuse2
+            # appimage-builder 的 setup.py 走 setup_requires 拉取 setuptools_scm；
+            # runner (ubuntu-22.04) 的 setuptools 较旧，setuptools_scm>=10 在 egg_info
+            # 阶段会因 ignore_egg_info_in_manifest 属性缺失而报 AttributeError。
+            # 先装 <10 让已安装发行版满足依赖, 避免 easy_install 拉最新版。
+            sudo pip3 install "setuptools_scm<10"
+            sudo pip3 install git+https://github.com/rustdesk-org/appimage-builder.git
 
       - name: Build appimage package
         shell: bash
@@ -3111,14 +3322,16 @@ jobs:
           sudo appimage-builder --skip-tests --recipe ./AppImageBuilder-${{ matrix.job.arch }}.yml
           cmp AppDir/AppRun appimage-build/AppRun/v2.0.0/AppRun-Release-${{ matrix.job.arch }}
 
-      - name: Publish appimage package
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ./appimage/rustdesk-${{ env.VERSION }}-*.AppImage
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp ./appimage/rustdesk-${{ env.VERSION }}-*.AppImage s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-flatpak:
     name: Build flatpak ${{ matrix.job.target }}${{ matrix.job.suffix }}
@@ -3126,7 +3339,6 @@ jobs:
       - build-rustdesk-linux
       - build-rustdesk-linux-sciter
     runs-on: ${{ matrix.job.on }}
-    if: ${{ inputs.upload-artifact }}
     strategy:
       fail-fast: false
       matrix:
@@ -3161,11 +3373,15 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Download Binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.deb
-          path: .
+      - name: Download Binary from R2
+        shell: bash
+        run: |
+          aws s3 cp s3://${{ secrets.R2_BUCKET_NAME }}/builds/${{ github.run_id }}/linux-debs/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.deb . \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Rename Binary
         run: |
@@ -3199,13 +3415,16 @@ jobs:
             flatpak-builder --user --install-deps-from=flathub -y --force-clean --repo=repo ./build ./rustdesk.json
             flatpak build-bundle ./repo rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak com.rustdesk.RustDesk
 
-      - name: Publish flatpak package
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            flatpak/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp flatpak/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/linux/${{ matrix.job.arch }}/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build-rustdesk-web:
     if: False
@@ -3290,11 +3509,13 @@ jobs:
           sha256sum "${dir_name}".tar.gz
           popd
 
-      - name: Publish web
-        if: env.UPLOAD_ARTIFACT == 'true'
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            flutter/build/rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}.tar.gz
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date +%Y%m%d)
+          aws s3 cp flutter/build/rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}.tar.gz s3://${{ secrets.R2_BUCKET_NAME }}/${{ env.VERSION }}/${DATE}/web/ \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

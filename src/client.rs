@@ -111,8 +111,23 @@ pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
 // Empirical restart reconnect grace window.
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
-pub const VIDEO_QUEUE_SIZE: usize = 120;
+pub const VIDEO_QUEUE_SIZE: usize = 6;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
+/// 丢弃队列标志的存活时限。
+///
+/// 丢弃标志 (discard_queue) 置位后, 解码线程会把收到的每一帧静默丢弃 (不解码、
+/// 不报错、不计数), 只等下一个关键帧来复位。若对端一直没送来关键帧, 画面就会
+/// 永久冻结, 只能手动重连。
+///
+/// 正常路径下复位是及时的: 本端发出 Misc::RefreshVideo / RefreshVideoDisplay
+/// 后, 对端会强制 IDR, 关键帧一到标志即被清除。但"对端没送来关键帧"这种异常
+/// (编码器没真正产出 IDR / 关键帧没被标记 / 链路中断) 必须有兜底, 否则一次
+/// 异常就足以让画面永久静止。
+///
+/// 因此该标志改为保存"丢弃截止时刻"而不是布尔量: 超过时限自动恢复解码。
+/// 解码器此时可能拿到缺少参考帧的 P 帧 (会报一次解码错误并触发一次刷新请求),
+/// 但好过把整条链路锁死 —— 后续的刷新请求会再次拿到关键帧。
+pub const DISCARD_QUEUE_TTL: Duration = Duration::from_secs(10);
 
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
@@ -369,6 +384,16 @@ fn tcp_punch_allowed() -> bool {
 
 impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
+
+    /// 远程控制会话（DEFAULT_CONN）建立时不携带 token；其余会话类型保持原样。
+    #[inline]
+    fn session_token<'a>(conn_type: ConnType, token: &'a str) -> &'a str {
+        if conn_type == ConnType::default() {
+            ""
+        } else {
+            token
+        }
+    }
 
     /// Start a new connection.
     pub async fn start(
@@ -822,6 +847,10 @@ impl Client {
         // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
+        // 当且仅当建立远程控制会话（DEFAULT_CONN）时不发送 token。
+        // 其他会话类型（文件传输 / 端口转发 / 摄像头 / 终端）保持原样。
+        // 注意: 置空发生在 secure_tcp 门控之前, 与上游 other_server 分支（token=""）行为一致。
+        let token = Self::session_token(conn_type, &token).to_owned();
         let mut start = Instant::now();
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
@@ -4000,7 +4029,7 @@ pub fn start_video_thread<F, T>(
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
-    discard_queue: Arc<RwLock<bool>>,
+    discard_queue: Arc<RwLock<Option<Instant>>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4014,22 +4043,44 @@ pub fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        // 显式标注类型: 下面 (从丢弃恢复解码时) 会先访问 video_handler 的字段,
+        // 那时 Option 的元素类型还没从后续的赋值推断出来, 不标注会报 E0282/E0609。
+        let mut video_handler: Option<VideoHandler> = None;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        // 上一帧是否处于"静默丢弃"状态: 用于检测"从丢弃恢复解码"的那一刻。
+        let mut was_discarding = false;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
+                                // 关键帧到了: 丢弃标志立即复位, 解码从关键帧重新开始。
+                                *discard_queue.write().unwrap() = None;
+                                // 关键帧是绕过队列直接送进来的, 队列里还压着它之前的旧帧
+                                // (推队列时只发了一个 VideoQueue 信号, 解码线程一次只 pop
+                                // 一帧, 排不干净)。IDR 之后按旧参考链去解这些帧必然报
+                                // "Could not find ref with POC N", 而每失败一次又会再请求
+                                // 一次关键帧。直接从队列里丢掉, 让解码从关键帧重新开始。
+                                {
+                                    let q = video_queue.read().unwrap();
+                                    while q.pop().is_some() {}
+                                }
                                 *vf
                             }
                             MediaData::VideoQueue => {
                                 if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
+                                    // 丢弃标志带时限: 超过 DISCARD_QUEUE_TTL 就恢复解码,
+                                    // 不能因为对端一直没送来关键帧而把画面永久锁死。
+                                    let discarding = discard_queue
+                                        .read()
+                                        .unwrap()
+                                        .map(|deadline| Instant::now() < deadline)
+                                        .unwrap_or(false);
+                                    if discarding {
+                                        was_discarding = true;
                                         continue;
                                     }
                                     vf
@@ -4042,6 +4093,15 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        if was_discarding {
+                            // 从"静默丢弃"恢复到解码: 这一帧很可能是缺少参考帧的 P 帧,
+                            // 解码会失败。清一次失败计数, 给对端送来关键帧留出余量,
+                            // 免得连续几次失败就把该格式误判为"不支持"而降级编码。
+                            was_discarding = false;
+                            if let Some(handler) = video_handler.as_mut() {
+                                handler.fail_counter = 0;
+                            }
+                        }
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
@@ -4097,6 +4157,12 @@ pub fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
+                                    // 参考链已经断了: 后面排队的 P 帧都缺参考帧, 逐帧解
+                                    // 只会逐帧报错, 而且每帧失败又会各自请求一次关键帧
+                                    // (实测能连发十几个 IDR)。置丢弃标志跳过它们, 由随后
+                                    // 到达的关键帧复位 (带 10s 兜底时限)。
+                                    *discard_queue.write().unwrap() =
+                                        Some(Instant::now() + crate::client::DISCARD_QUEUE_TTL);
                                     session.refresh_video(display as _);
                                 }
                                 _ => {}

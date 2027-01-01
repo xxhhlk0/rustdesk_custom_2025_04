@@ -408,6 +408,14 @@ class InputModel {
     }
   }
 
+  /// Cancel any pending throttled mousemove on session close, so the stale
+  /// timer never fires into a torn-down session.
+  void disposeMouseMoveThrottle() {
+    _pendingMouseMoveTimer?.cancel();
+    _pendingMouseMoveTimer = null;
+    _pendingMouseMoveEvt = null;
+  }
+
   final WeakReference<FFI> parent;
   String keyboardMode = '';
 
@@ -455,6 +463,14 @@ class InputModel {
 
   bool _pointerMovedAfterEnter = false;
   bool _pointerInsideImage = false;
+
+  // mousemove 节流合并: 高频 PointerMoveEvent(~144Hz) 全量注入导致被控端输入事件积压,
+  // 与拖动消费率(30-60fps)不匹配产生秒级滞后。move 只发最新位置(~15ms 对齐系统
+  // coalescing), down/up/wheel 不受节流。
+  static const int _kMouseMoveThrottleUs = 15000;
+  int _lastMouseMoveSentUs = 0;
+  Timer? _pendingMouseMoveTimer;
+  Map<String, dynamic>? _pendingMouseMoveEvt;
 
   // mouse
   final isPhysicalMouse = false.obs;
@@ -1632,6 +1648,22 @@ class InputModel {
     }
   }
 
+  void onMobileMouseExit(PointerExitEvent event) {
+    if (event.kind != ui.PointerDeviceKind.mouse ||
+        event.down ||
+        event.buttons != 0 ||
+        event.synthesized ||
+        relativeMouseMode.value ||
+        (isViewOnly && !showMyCursor)) {
+      return;
+    }
+    final bounds = Offset.zero & parent.target!.canvasModel.size;
+    final pos = _pointerPositionForRemoteCanvas(event);
+    if (bounds.contains(pos) || !bounds.contains(lastMousePos)) return;
+    // A fast hover can cross the bottom bar without landing on the last canvas row.
+    handleMouse(getMouseEventMove(), pos, edgeScroll: useEdgeScroll);
+  }
+
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
     _lastScale = 1.0;
     _stopFling = true;
@@ -1868,6 +1900,12 @@ class InputModel {
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        if (isMobile) {
+          // A pinch can move the desktop under a stationary mouse without a hover.
+          handleMouse(getMouseEventMove(),
+              canvasPosition,
+              moveCanvas: false);
+        }
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
       }
     }
@@ -1891,6 +1929,11 @@ class InputModel {
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        if (isMobile && lastMousePos != canvasPosition) {
+          handleMouse(getMouseEventMove(),
+              canvasPosition,
+              moveCanvas: false);
+        }
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
       }
     }
@@ -2230,10 +2273,48 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
-      bind.sessionSendMouse(
-          sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
+      _sendMouseToPeerThrottled(evtToPeer);
     }
     return evtToPeer;
+  }
+
+  void _sendMouseToPeer(Map<String, dynamic> evt) {
+    bind.sessionSendMouse(
+        sessionId: sessionId, msg: json.encode(modify(evt)));
+  }
+
+  void _flushPendingMouseMove() {
+    _pendingMouseMoveTimer?.cancel();
+    _pendingMouseMoveTimer = null;
+    final evt = _pendingMouseMoveEvt;
+    _pendingMouseMoveEvt = null;
+    if (evt != null) {
+      _lastMouseMoveSentUs = DateTime.now().microsecondsSinceEpoch;
+      _sendMouseToPeer(evt);
+    }
+  }
+
+  void _sendMouseToPeerThrottled(Map<String, dynamic> evt) {
+    if (evt['type'] != kMouseEventTypeDefault) {
+      // down/up: 位置只由 move 传达(x=y=0), 必须先把 pending move 冲刷出去再发
+      _flushPendingMouseMove();
+      _sendMouseToPeer(evt);
+      return;
+    }
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
+    final elapsed = nowUs - _lastMouseMoveSentUs;
+    if (elapsed >= _kMouseMoveThrottleUs) {
+      _pendingMouseMoveTimer?.cancel();
+      _pendingMouseMoveTimer = null;
+      _pendingMouseMoveEvt = null;
+      _lastMouseMoveSentUs = nowUs;
+      _sendMouseToPeer(evt);
+    } else {
+      _pendingMouseMoveEvt = evt;
+      _pendingMouseMoveTimer ??= Timer(
+          Duration(microseconds: _kMouseMoveThrottleUs - elapsed),
+          _flushPendingMouseMove);
+    }
   }
 
   Point? handlePointerDevicePos(
@@ -2276,11 +2357,25 @@ class InputModel {
     x -= CanvasModel.leftToEdge;
     if (isMove) {
       final canvasModel = parent.target!.canvasModel;
+      final mobileMouse = isMobile && kind == kPointerEventKindMouse;
 
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
       } else if (moveCanvas) {
+        if (mobileMouse && buttons == 0 && !canvas.size.isEmpty) {
+          x = x.clamp(0.0, max(0.0, canvas.size.width - 1));
+          y = y.clamp(0.0, max(0.0, canvas.size.height - 1));
+        }
         canvasModel.moveDesktopMouse(x, y);
+        if (mobileMouse) {
+          final cursor = canvasModel.mobileMouseCursor;
+          if (cursor != null) {
+            x = cursor.dx;
+            y = cursor.dy;
+          }
+          canvas.x = canvasModel.x;
+          canvas.y = canvasModel.y;
+        }
       }
 
       canvasModel.updateLocalCursor(x, y);

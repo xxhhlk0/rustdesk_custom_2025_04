@@ -420,7 +420,10 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            // Apply an explicit controller FPS change immediately; later delay samples can lower it.
+            user.delay.fps = Some(fps);
         }
+        self.adjust_fps();
     }
 
     pub fn user_auto_adjust_fps(&mut self, id: i32, fps: u32) {
@@ -671,6 +674,13 @@ impl VideoQoS {
             .min()
             .unwrap_or(FPS)
             .clamp(MIN_FPS, MAX_FPS)
+    }
+
+    /// Frame rate cap asked by the viewers: each viewer's custom/auto-adjust
+    /// limit, minimum across viewers. Used to pin the send interval to the
+    /// client-requested cap instead of the adaptive VideoQoS frame rate.
+    pub fn client_fps_cap(&self) -> u32 {
+        self.highest_fps()
     }
 
     // Get latest quality settings from all users

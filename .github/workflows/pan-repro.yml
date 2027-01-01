@@ -1,0 +1,44 @@
+name: pan-repro
+
+on:
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: "3.24.5"
+
+jobs:
+  build-pan-repro:
+    name: build pan_repro apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build apk
+        working-directory: tools/pan_repro
+        run: |
+          flutter pub get
+          flutter build apk --debug
+
+      - name: Upload to R2
+        shell: bash
+        run: |
+          DATE=$(date -u +%Y%m%d)
+          aws s3 cp tools/pan_repro/build/app/outputs/flutter-apk/app-debug.apk \
+            s3://${{ secrets.R2_BUCKET_NAME }}/repro/${DATE}/pan-repro-debug.apk \
+            --endpoint-url ${{ secrets.R2_ENDPOINT_URL }} \
+            --region auto
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

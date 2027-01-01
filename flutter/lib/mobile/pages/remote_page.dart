@@ -22,11 +22,21 @@ import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
+import '../../models/surface_decode.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
+
+/// Zero-copy Surface rendering via a native TextureView platform view.
+///
+/// Off by default: the platform view never composites when it is laid out larger
+/// than the window, and the canvas fitting/pinch zoom both key off
+/// `imageModel.image`, which this path never produces. The software renderer
+/// already reaches the target frame rate with hardware decoding, so it stays the
+/// default until the zero-copy path gets a size source of its own.
+const bool kEnableSurfaceDecode = false;
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
@@ -106,6 +116,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
+  bool _surfaceTried = false;
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -166,8 +177,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _registerMobileChatShortcut();
         registerToolbarShortcuts(context, widget.id, gFFI);
       }
+      if (isAndroid && kEnableSurfaceDecode) {
+        _startSurfaceWatch();
+      }
     });
     WidgetsBinding.instance.addObserver(this);
+
+    if (isAndroid && kEnableSurfaceDecode) {
+      // The surface decoder consumes every frame, so the software "first image"
+      // callback may never fire. Watch from the start instead, otherwise the
+      // connection stays on "waiting for image" with an unfitted, black canvas.
+      Future.delayed(const Duration(seconds: 1), () {
+        if (mounted) _startSurfaceWatch();
+      });
+    }
 
     inputModel.keyboardInputAllowed = true;
 
@@ -207,6 +230,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.dispose();
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
+    if (_surfaceTried) {
+      SurfaceDecode.instance.reset();
+    }
     inputModel.keyboardInputAllowed = true;
     await gFFI.close();
     _timer?.cancel();
@@ -224,10 +250,27 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeMetrics() {
+    if (isMobile) gFFI.canvasModel.updateMobileViewport();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      _requestKeyFrameOnResume();
     }
+  }
+
+  // 后台期间视频帧仍在到达, 但界面不消费, 队列很快积压。回前台时积压的旧帧
+  // 会被丢弃 (discard_queue), 解码器随后只能等下一个关键帧; 而被控端只在队列
+  // 再次积压触发 refresh 时才补发 IDR, 于是画面长时间停在 0fps, 直到用户手动
+  // 切换编码器等操作强制重建。这里在回前台时主动请求一次关键帧, 让解码器立即
+  // 恢复, 无需等待积压或人工干预。
+  void _requestKeyFrameOnResume() {
+    final pi = gFFI.ffiModel.pi;
+    if (pi.displays.isEmpty) return;
+    sessionRefreshVideo(sessionId, pi);
   }
 
   // For client side
@@ -482,11 +525,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  /// Starts the zero-copy watcher once per session. Either the connection start
+  /// or the first software image may get here first; the guard allows one run.
+  void _startSurfaceWatch() {
+    if (_surfaceTried || !kEnableSurfaceDecode || !isAndroid) return;
+    _surfaceTried = true;
+    // Ask for a key frame so the surface decoder gets SPS/PPS right away
+    // instead of waiting for the next natural IDR.
+    sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
+    SurfaceDecode.instance.startWatch().then((ok) {
+      if (!mounted || !ok) return;
+      SurfaceDecode.instance.markFirstFrameShown();
+      setState(() {});
+    });
+  }
+
+  Widget _bottomWidget() {
+    final showBar = !_showGestureHelp &&
+        _showBar &&
+        gFFI.ffiModel.pi.displays.isNotEmpty;
+    final bar = showBar ? getBottomAppBar() : null;
+    final height = bar?.height ?? 0.0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) gFFI.canvasModel.setBottomBarInset(height);
+    });
+    return bar ?? (_showGestureHelp ? getGestureHelp() : const Offstage());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -567,12 +631,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               return Container(
                                 color: MyTheme.canvasColor,
                                 child: withKeyHelpTools(
-                                    inputModel.isPhysicalMouse.value
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
-                                          )),
+                                    RawTouchGestureDetectorRegion(
+                                      child: getBodyForMobile(),
+                                      ffi: gFFI,
+                                    )),
                               );
                             }),
                           ),
@@ -592,6 +654,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     return RawPointerMouseRegion(
       cursor: ffiModel.keyboard ? SystemMouseCursors.none : MouseCursor.defer,
       inputModel: inputModel,
+      onExit: isMobile ? inputModel.onMobileMouseExit : null,
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
       child: gFFI.ffiModel.pi.isSet.isTrue
@@ -603,9 +666,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget getBottomAppBar() {
+  BottomAppBar getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
     return BottomAppBar(
+      // The pending chat button otherwise expands the row to the window height.
+      height: kMinInteractiveDimension,
       elevation: 10,
       color: MyTheme.accent,
       child: Row(
@@ -711,7 +776,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
-      !gFFI.inputModel.relativeMouseMode.value;
+      // Android hides the system pointer while relative mode owns the mouse,
+      // so the remote cursor has to stay visible.
+      (!gFFI.inputModel.relativeMouseMode.value || isAndroid);
 
   // The key bar sits above the canvas, outside its gesture region: a touch on the bar must not
   // also reach the canvas recognizers, which would send it to the remote as a mouse event.
@@ -739,7 +806,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
+            // The video surface is an Android-only zero-copy path: its
+            // `rustdesk/video` platform view factory is registered in
+            // MainActivity. Building an AndroidView on iOS is not merely
+            // useless, it aborts the app: AndroidViewController.dispose()
+            // sends `{'id': ..., 'hybrid': ...}` through the platform_views
+            // channel, while the Darwin engine handler expects a bare int and
+            // calls `[call.arguments longLongValue]` on it. A dictionary does
+            // not respond to that selector, so every session teardown raised
+            // `-[__NSDictionaryM longLongValue]` -> NSInvalidArgumentException
+            // -> SIGABRT. Keep the surface Android-only.
+            if (isAndroid && kEnableSurfaceDecode)
+              SurfacePaint(ffiModel: gFFI.ffiModel),
+            Obx(() => SurfaceDecode.instance.enabled.value
+                ? const SizedBox.shrink()
+                : ImagePaint(ffiModel: gFFI.ffiModel)),
             Positioned(
               top: 10,
               right: 10,
@@ -1221,6 +1302,72 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
               (_fn ? fn : []) +
               (_more ? more : []),
         ));
+  }
+}
+
+/// 上一次打印过的 SurfacePaint 尺寸组合, 避免每帧重建都刷日志。
+String _lastLoggedSize = '';
+
+class SurfacePaint extends StatelessWidget {
+  final FfiModel ffiModel;
+  const SurfacePaint({Key? key, required this.ffiModel}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final m = Provider.of<ImageModel>(context);
+    final c = Provider.of<CanvasModel>(context);
+    final s = c.scale;
+    final adjust = c.getAdjustY();
+    return Obx(() {
+      // 尺寸来源优先级: 对端显示器尺寸 > 最后一帧图像 > surface 上报值 > 兜底。
+      //
+      // 关键是别用 surface 上报值当第一顺位: surface 是在 configure 时按 TextureView
+      // 当时的窗口尺寸建解码器的, output_format 里读到的宽高经常就是那个窗口尺寸,
+      // 而窗口尺寸本身又来自本 widget —— 一旦读到手机屏比例, 就会锁死成错的,
+      // 表现是"刚进去那一瞬间对的(软件渲染), 切到零拷贝后比例突变"。
+      // 对端显示器尺寸来自 PeerInfo, 首帧之前就已知且不会变, 宽高比与码流一致
+      // (码流可能被缩放, 但比例不变), 所以用它做基准最稳。
+      var w = 0.0;
+      var h = 0.0;
+      final displays = ffiModel.pi.getCurDisplays();
+      if (displays.isNotEmpty && displays[0].width > 0 && displays[0].height > 0) {
+        w = displays[0].width.toDouble();
+        h = displays[0].height.toDouble();
+      }
+      if (w <= 0 || h <= 0) {
+        w = m.image?.width.toDouble() ?? 0;
+        h = m.image?.height.toDouble() ?? 0;
+      }
+      if (w <= 0 || h <= 0) {
+        final parts = SurfaceDecode.instance.size.value.split('x');
+        if (parts.length == 2) {
+          w = double.tryParse(parts[0]) ?? 0;
+          h = double.tryParse(parts[1]) ?? 0;
+        }
+      }
+      if (w <= 0 || h <= 0) {
+        w = 2560.0;
+        h = 1440.0;
+      }
+      final tag = '${w}x$h|img=${m.image?.width ?? 0}x${m.image?.height ?? 0}'
+          '|rep=${SurfaceDecode.instance.size.value}';
+      if (tag != _lastLoggedSize) {
+        _lastLoggedSize = tag;
+        debugPrint('[Surface] layout $tag (displays=${displays.length > 0 ? "${displays[0].width}x${displays[0].height}" : "-"})');
+      }
+      // Lay the platform view out at the on-screen rect, the same box the
+      // software painter fills. A platform view sized in stream pixels is
+      // larger than the window and never got composited here; keeping the box
+      // aspect equal to the stream's lets the TextureView scale the picture
+      // down without distortion.
+      return Positioned(
+        left: c.x,
+        top: c.y + adjust,
+        width: w * s,
+        height: h * s,
+        child: const AndroidView(viewType: 'rustdesk/video'),
+      );
+    });
   }
 }
 

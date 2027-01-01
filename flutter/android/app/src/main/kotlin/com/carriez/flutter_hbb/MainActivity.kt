@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.WindowManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -31,6 +32,10 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import androidx.annotation.RequiresApi
 import org.json.JSONArray
 import org.json.JSONObject
@@ -56,6 +61,21 @@ class MainActivity : FlutterActivity() {
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
+
+    // Android O+ pointer capture: delivers raw relative deltas that bypass the
+    // system pointer acceleration, mirroring the macOS native relative mode.
+    private var hostMethodChannel: MethodChannel? = null
+    private var relativeMouseCaptureRequested = false
+    private var relativeMouseRemainderX = 0f
+    private var relativeMouseRemainderY = 0f
+    private var captureEventLogCount = 0
+    private var captureReported = false
+    private var videoTextureId: Long = -1L
+    private var videoSurfaceTexture: android.graphics.SurfaceTexture? = null
+    private val captureRetry = Runnable {
+        if (relativeMouseCaptureRequested) requestRelativeMouseCapture()
+    }
+    private var capturedPointerListener: View.OnCapturedPointerListener? = null
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -91,6 +111,11 @@ class MainActivity : FlutterActivity() {
             channelTag
         )
         initFlutterChannel(flutterMethodChannel!!)
+        initHostChannel(flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "rustdesk/video",
+            VideoPlatformViewFactory(flutterEngine.dartExecutor.binaryMessenger)
+        )
         thread {
             try {
                 setCodecInfo()
@@ -118,6 +143,238 @@ class MainActivity : FlutterActivity() {
             findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)?.requestFocus()
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The system drops pointer capture when the window loses focus.
+        if (hasFocus && relativeMouseCaptureRequested &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+        ) {
+            requestRelativeMouseCapture()
+        }
+    }
+
+    private fun initVideoTexture(flutterEngine: FlutterEngine) {
+        try {
+            val entry = flutterEngine.renderer.createSurfaceTexture()
+            videoSurfaceTexture = entry.surfaceTexture()
+            videoTextureId = entry.id()
+            videoSurfaceTexture?.setDefaultBufferSize(2560, 1440)
+            Log.i(logTag, "video texture ready: $videoTextureId")
+        } catch (e: Exception) {
+            Log.e(logTag, "initVideoTexture failed: ${e.message}")
+        }
+    }
+
+    private fun setSurfaceDecode(enable: Boolean, width: Int, height: Int): Boolean {
+        val texture = videoSurfaceTexture ?: return false
+        FFI.setVideoSurface(if (enable) Surface(texture) else null)
+        Log.i(logTag, "surface decode: $enable ${width}x${height}")
+        return enable
+    }
+
+    private fun initHostChannel(flutterEngine: FlutterEngine) {        hostMethodChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "org.rustdesk.rustdesk/host"
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "enableNativeRelativeMouseMode" -> result.success(enableRelativeMouseCapture())
+                    "disableNativeRelativeMouseMode" -> {
+                        disableRelativeMouseCapture()
+                        result.success(true)
+                    }
+                    "getVideoTextureId" -> result.success(videoTextureId)
+                    "setSurfaceDecode" -> result.success(
+                        setSurfaceDecode(
+                            call.argument<Boolean>("enable") == true,
+                            call.argument<Int>("width") ?: 0,
+                            call.argument<Int>("height") ?: 0
+                        )
+                    )
+                    "isSurfaceFrameReady" -> result.success(FFI.isSurfaceFrameReady())
+                    "getVideoSurfaceSize" -> result.success(FFI.getVideoSurfaceSize())
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    private fun captureTargetView(): View? {
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return null
+        return findFlutterView(root)
+    }
+
+    private fun findFlutterView(view: View): View? {
+        if (view is FlutterView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findFlutterView(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun enableRelativeMouseCapture(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        // Capture must be requested on the focused view, which is the FlutterView.
+        val view = captureTargetView() ?: return false
+        relativeMouseRemainderX = 0f
+        relativeMouseRemainderY = 0f
+        captureEventLogCount = 0
+        captureReported = false
+        relativeMouseCaptureRequested = true
+        val listener = View.OnCapturedPointerListener { _, event ->
+            handleCapturedPointerEvent(event)
+        }
+        capturedPointerListener = listener
+        view.setOnCapturedPointerListener(listener)
+        Log.i(logTag, "enableRelativeMouseCapture view=${view.javaClass.simpleName}")
+        requestRelativeMouseCapture()
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun requestRelativeMouseCapture() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val view = captureTargetView() ?: return
+        // Always request: the system may report the capture as held while it
+        // has actually been dropped, and skipping the call then loses the mouse
+        // for good. Re-requesting is harmless when it is already granted.
+        view.requestPointerCapture()
+        Log.i(logTag, "requestPointerCapture hasCapture=${view.hasPointerCapture()} focus=${view.hasWindowFocus()}")
+        // The grant is asynchronous, report what the system actually did.
+        view.post { reportPointerCaptureState() }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun reportPointerCaptureState() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        // Only report a granted capture: the request is asynchronous and an
+        // early check would clear the pending state on the Dart side.
+        if (captureTargetView()?.hasPointerCapture() != true) return
+        if (captureReported) return
+        captureReported = true
+        try {
+            hostMethodChannel?.invokeMethod("onPointerCaptureChanged", true)
+        } catch (e: Exception) {
+            Log.w(logTag, "reportPointerCaptureState failed: ${e.message}")
+        }
+    }
+
+    private fun disableRelativeMouseCapture() {
+        relativeMouseCaptureRequested = false
+        captureReported = false
+        captureTargetView()?.removeCallbacks(captureRetry)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            captureTargetView()?.let { view ->
+                view.setOnCapturedPointerListener(null)
+                capturedPointerListener = null
+                if (view.hasPointerCapture()) {
+                    view.releasePointerCapture()
+                }
+            }
+            reportPointerCaptureState()
+        }
+    }
+
+    private fun handleCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (!relativeMouseCaptureRequested) return false
+        // A captured event proves the system granted the capture, which can
+        // happen after the asynchronous state check ran.
+        if (!captureReported) {
+            captureReported = true
+            try {
+                hostMethodChannel?.invokeMethod("onPointerCaptureChanged", true)
+            } catch (e: Exception) {
+                Log.w(logTag, "report capture failed: ${e.message}")
+            }
+        }
+        val source = event.source
+        // Some devices keep reporting SOURCE_MOUSE after capture; axes are
+        // relative in that state, so accept it as well.
+        val isRelative = source == InputDevice.SOURCE_MOUSE_RELATIVE ||
+            source == InputDevice.SOURCE_TOUCHPAD ||
+            source == InputDevice.SOURCE_MOUSE
+        if (!isRelative) return false
+        if (captureEventLogCount < 5) {
+            captureEventLogCount++
+            Log.d(
+                logTag,
+                "captured source=$source action=${event.actionMasked} " +
+                    "x=${event.getAxisValue(MotionEvent.AXIS_X)} " +
+                    "y=${event.getAxisValue(MotionEvent.AXIS_Y)} " +
+                    "rx=${event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)} " +
+                    "ry=${event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)} " +
+                    "buttons=${event.buttonState}"
+            )
+        }
+        val axisX: Int
+        val axisY: Int
+        if (source == InputDevice.SOURCE_TOUCHPAD) {
+            axisX = MotionEvent.AXIS_RELATIVE_X
+            axisY = MotionEvent.AXIS_RELATIVE_Y
+        } else {
+            axisX = MotionEvent.AXIS_X
+            axisY = MotionEvent.AXIS_Y
+        }
+        var dx = event.getAxisValue(axisX)
+        var dy = event.getAxisValue(axisY)
+        for (i in 0 until event.historySize) {
+            dx += event.getHistoricalAxisValue(axisX, i)
+            dy += event.getHistoricalAxisValue(axisY, i)
+        }
+        // Keep the fractional part so slow movements are not rounded away.
+        relativeMouseRemainderX += dx
+        relativeMouseRemainderY += dy
+        val x = relativeMouseRemainderX.toInt()
+        val y = relativeMouseRemainderY.toInt()
+        relativeMouseRemainderX -= x
+        relativeMouseRemainderY -= y
+        if (x != 0 || y != 0) {
+            hostMethodChannel?.invokeMethod("onMouseDelta", mapOf("dx" to x, "dy" to y))
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_BUTTON_PRESS ->
+                sendMouseButton(event.actionButton, true)
+            MotionEvent.ACTION_BUTTON_RELEASE ->
+                sendMouseButton(event.actionButton, false)
+            MotionEvent.ACTION_DOWN ->
+                sendMouseButton(MotionEvent.BUTTON_PRIMARY, true)
+            MotionEvent.ACTION_UP ->
+                sendMouseButton(MotionEvent.BUTTON_PRIMARY, false)
+            MotionEvent.ACTION_SCROLL -> sendMouseWheel(
+                event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            )
+        }
+        return true
+    }
+
+    private fun sendMouseButton(button: Int, down: Boolean) {
+        if (button == 0) return
+        hostMethodChannel?.invokeMethod(
+            "onMouseButton",
+            mapOf("buttons" to button, "down" to down)
+        )
+    }
+
+    private fun sendMouseWheel(horizontal: Float, vertical: Float) {
+        // Android reports a positive axis as scrolling right/down, RustDesk
+        // expects the opposite sign.
+        val dx = when {
+            horizontal > 0 -> -1
+            horizontal < 0 -> 1
+            else -> 0
+        }
+        val dy = when {
+            vertical > 0 -> -1
+            vertical < 0 -> 1
+            else -> 0
+        }
+        if (dx == 0 && dy == 0) return
+        hostMethodChannel?.invokeMethod("onMouseWheel", mapOf("dx" to dx, "dy" to dy))
     }
 
     private fun requestMediaProjection() {
@@ -256,6 +513,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         documentPicker.close()
         Log.e(logTag, "onDestroy")
+        disableRelativeMouseCapture()
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
         // former gets onTaskRemoved, so close outgoing sessions here too,

@@ -25,6 +25,11 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// 连续多少秒没有解码输出即判定为"画面冻结"。
+// 冻结时不能再把丢弃队列置位 (见下方出站消息分支): 置位等于自己把后续帧全部
+// 静默丢弃, 而丢弃标志要等对端的关键帧才复位 —— 对端此时恰恰也可能给不出关键帧,
+// 于是自己请求刷新、自己把画面锁死, 形成死循环。
+const FROZEN_DISCARD_THRESHOLD: usize = 3;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -855,12 +860,21 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
+                                // 冻结中的客户端必须继续解码, 不能把队列全丢掉干等关键帧:
+                                // 丢掉之后若关键帧迟迟不来, 每一帧都会被静默丢弃
+                                // (无解码错误、无日志), 画面永久冻结, 只能手动重连。
+                                if v.fps_control.inactive_counter < FROZEN_DISCARD_THRESHOLD {
+                                    *v.discard_queue.write().unwrap() =
+                                        Some(Instant::now() + crate::client::DISCARD_QUEUE_TTL);
+                                }
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                if v.fps_control.inactive_counter < FROZEN_DISCARD_THRESHOLD {
+                                    *v.discard_queue.write().unwrap() =
+                                        Some(Instant::now() + crate::client::DISCARD_QUEUE_TTL);
+                                }
                             }
                         }
                         _ => {}
@@ -1581,6 +1595,46 @@ impl<T: InvokeUiSession> Remote<T> {
             custom_fps = 30;
         }
         let inactive_threshold = 15;
+        // 请求刷新(关键帧)。必须放在下面 `let Some(min_decode_fps) = ... else { return }` 之前:
+        // 画面长时间无解码输出时 inactive_counter 会顶到阈值, 使 min_decode_fps 变成 None 而提前
+        // return, 把唯一的求救通道一起跳过 —— 那恰恰是最需要关键帧的时刻。队列积压与画面冻结
+        // 都应请求刷新; refresh_times 不再设上限(旧代码 20 次用完后长会话彻底失去自愈能力),
+        // 只保留 10 秒节流。
+        const REFRESH_FROZEN_SECS: usize = FROZEN_DISCARD_THRESHOLD;
+        for (display, thread) in self.video_threads.iter_mut() {
+            let ctl = &mut thread.fps_control;
+            let (queue_len, queue_cap) = {
+                let q = thread.video_queue.read().unwrap();
+                (q.len(), q.capacity())
+            };
+            let frozen = ctl.inactive_counter >= REFRESH_FROZEN_SECS;
+            let backed_up = queue_len > std::cmp::max(1, queue_cap / 2);
+            let throttled = ctl
+                .last_refresh_instant
+                .map(|t| t.elapsed().as_secs() > 10)
+                .unwrap_or(true);
+            // 自愈看门狗: discard_queue 卡在 true 时, 解码线程会把收到的每一帧都
+            // 静默丢弃 (client.rs 的 VideoQueue 分支直接 continue): 不解码、不报错、
+            // 不计数, 画面永久冻结, 只能手动重连。
+            // 该标志由本端发出 Misc::RefreshVideo / RefreshVideoDisplay 时置位
+            // (出站消息分支), 正常靠对端随后发来的 key=1 帧复位; 对端这一轮没给出
+            // 关键帧时就没有复位机会。这里在判定冻结后主动清掉, 让解码链路恢复:
+            // 多解一帧依赖可能不完整的 P 帧, 好过把整条链路锁死。
+            if frozen {
+                *thread.discard_queue.write().unwrap() = None;
+            }
+            if (frozen || backed_up) && throttled {
+                self.handler.refresh_video(*display as _);
+                log::info!(
+                    "Refresh display {} (frozen={}, queue={}) to reduce delay",
+                    display,
+                    frozen,
+                    queue_len
+                );
+                ctl.refresh_times += 1;
+                ctl.last_refresh_instant = Some(Instant::now());
+            }
+        }
         let max_queue_len = self
             .video_threads
             .iter()
@@ -1611,12 +1665,15 @@ impl<T: InvokeUiSession> Remote<T> {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
             let len = thread.video_queue.read().unwrap().len();
-            let decode_fps = thread.decode_fps.read().unwrap().clone()?;
             let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            // 旧条件 `len > decode_fps / 2` 拿队列长度(上限 VIDEO_QUEUE_SIZE)跟帧率比,
+            // 量纲不同: 6 格的队列永远到不了 ~66, "队列一满就降 fps" 从来没触发过,
+            // 于是自动 fps 一路顶到上限, 队列反复溢出。改成按队列容量判断。
+            if len > 1 && last_auto_fps > limited_fps || len > crate::client::VIDEO_QUEUE_SIZE / 2
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
@@ -1637,8 +1694,18 @@ impl<T: InvokeUiSession> Remote<T> {
         if last_auto_fps.is_none() || should_decrease || should_increase {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
+            if should_decrease && max_queue_len > crate::client::VIDEO_QUEUE_SIZE / 2 {
+                // 队列已过容量一半, 说明当前 fps 下游吃不下: 砍到上限的 3/4 让队列排空。
+                // (原条件是 `limited_fps < max_queue_len`, 拿 fps 和队列长度比, 永远不
+                // 成立, 降档其实没生效过。)
+                auto_fps = (limited_fps * 3 / 4).max(1);
+            } else if should_increase && last_auto_fps.is_some() {
+                // 上调限步: 一步跳到上限会立刻把队列灌满, 下一拍又被砍半, 实测在
+                // 33~120 之间反复横跳, 每跳一次都伴随溢出和刷新。每次最多加 10。
+                auto_fps = std::cmp::min(
+                    limited_fps,
+                    last_auto_fps.unwrap_or(custom_fps as _) + 10,
+                );
             }
             if auto_fps < 1 {
                 auto_fps = 1;
@@ -1655,23 +1722,6 @@ impl<T: InvokeUiSession> Remote<T> {
                 allow_err!(peer.send(&msg).await);
                 log::info!("Set fps to {}", auto_fps);
                 self.last_auto_fps = Some(auto_fps);
-            }
-        }
-        // send refresh
-        for (display, thread) in self.video_threads.iter_mut() {
-            let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
-            if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
-            {
-                // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
-                self.handler.refresh_video(*display as _);
-                log::info!("Refresh display {} to reduce delay", display);
-                ctl.refresh_times += 1;
-                ctl.last_refresh_instant = Some(Instant::now());
             }
         }
     }
@@ -1742,8 +1792,24 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
+                            // 队列满了, 说明本端跟不上。被挤出去的那一帧会让后面排队的
+                            // P 帧全部失去参考帧: 逐帧解码会逐帧失败, 而每帧失败又会各自
+                            // 请求一次关键帧 —— 实测一次溢出能在 3 秒里连发 ~20 个 IDR,
+                            // 期间画面几乎全是 I 帧, 表现就是卡顿/冻结, 而且越救越糟。
+                            // 改成整队丢弃 + 丢弃到关键帧 + 刷新限频: 一次溢出只换一个 IDR。
+                            while video_queue.pop().is_some() {}
                             drop(video_queue);
-                            self.handler.refresh_video(display as _);
+                            *thread.discard_queue.write().unwrap() =
+                                Some(Instant::now() + crate::client::DISCARD_QUEUE_TTL);
+                            let throttled = thread
+                                .fps_control
+                                .last_refresh_instant
+                                .map(|t| t.elapsed() > Duration::from_millis(500))
+                                .unwrap_or(true);
+                            if throttled {
+                                thread.fps_control.last_refresh_instant = Some(Instant::now());
+                                self.handler.refresh_video(display as _);
+                            }
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
                         }
@@ -2913,7 +2979,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
-        let discard_queue = Arc::new(RwLock::new(false));
+        let discard_queue = Arc::new(RwLock::new(None));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -3169,14 +3235,17 @@ struct VideoThread {
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
-    discard_queue: Arc<RwLock<bool>>,
+    /// None = 不丢弃; Some(deadline) = 丢弃到该时刻为止。
+    /// 见 crate::client::DISCARD_QUEUE_TTL 的说明。
+    discard_queue: Arc<RwLock<Option<Instant>>>,
     fps_control: FpsControl,
 }
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        *self.discard_queue.write().unwrap() =
+            Some(Instant::now() + crate::client::DISCARD_QUEUE_TTL);
     }
 }
 

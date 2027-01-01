@@ -2186,6 +2186,12 @@ class ViewStyle {
         final s1 = width / displayWidth;
         final s2 = height / displayHeight;
         s = s1 < s2 ? s1 : s2;
+      } else if (isMobile && displayWidth > 0 && displayHeight > 0) {
+        if (width > 0) {
+          s = width / displayWidth;
+        } else if (height > 0) {
+          s = height / displayHeight;
+        }
       }
     } else if (style == kRemoteViewStyleCustom) {
       // Custom scale is session-scoped and applied in CanvasModel.updateViewStyle()
@@ -2248,6 +2254,13 @@ class EdgeScrollFallbackState {
   }
 }
 
+/// How close to the view edge the pointer has to be before the mobile canvas
+/// slides. Measured in view pixels, so neither the remote resolution nor the
+/// zoom changes when the slide starts.
+const _kMobileEdgeBand = 40.0;
+
+const _kMobileEdgePanStep = 12.0;
+
 class CanvasModel with ChangeNotifier {
   // image offset of canvas
   double _x = 0;
@@ -2258,6 +2271,7 @@ class CanvasModel with ChangeNotifier {
   bool _locked = false;
   double _devicePixelRatio = 1.0;
   Size _size = Size.zero;
+  double _bottomBarInset = 0;
   // the tabbar over the image
   // double tabBarHeight = 0.0;
   // the window border's width
@@ -2348,8 +2362,11 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
+  MediaQueryData get _mediaData => MediaQueryData.fromView(
+      WidgetsBinding.instance.platformDispatcher.implicitView ?? ui.window);
+
   Size getSize() {
-    final mediaData = MediaQueryData.fromView(ui.window);
+    final mediaData = _mediaData;
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
     double w = size.width - leftToEdge - rightToEdge;
@@ -2357,12 +2374,12 @@ class CanvasModel with ChangeNotifier {
     if (isMobile) {
       // Account for horizontal safe area insets on both orientations.
       w = w - mediaData.padding.left - mediaData.padding.right;
-      // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
-      // bottom overlay (e.g. key-help tools) so the canvas is not covered.
-      h = h -
-          mediaData.viewInsets.bottom -
-          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
-              0);
+      // Scaffold lays the keyboard over the bottom bar, including its SafeArea.
+      final bar = _bottomBarInset > 0
+          ? _bottomBarInset + mediaData.padding.bottom
+          : 0.0;
+      h -= max(mediaData.viewInsets.bottom, bar);
+      h -= getAdjustY();
       // Orientation-specific handling:
       //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
       //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
@@ -2389,10 +2406,27 @@ class CanvasModel with ChangeNotifier {
   double getAdjustY() {
     final bottom =
         parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
-    return max(bottom - MediaQueryData.fromView(ui.window).padding.top, 0);
+    return max(bottom - _mediaData.padding.top, 0);
   }
 
   updateSize() => _size = getSize();
+
+  void updateMobileViewport() {
+    updateSize();
+    _mobilePanAnchor = null;
+    // The keyboard can shrink the viewport before the original offset is saved.
+    if (_size.isEmpty || _mediaData.viewInsets.bottom > 0) return;
+    final before = Offset(_x, _y);
+    clampToViewport();
+    if (_x != before.dx || _y != before.dy) notifyListeners();
+  }
+
+  void setBottomBarInset(double height) {
+    if (height == _bottomBarInset) return;
+    _bottomBarInset = height;
+    updateSize();
+    updateViewStyle();
+  }
 
   updateViewStyle({refreshMousePos = true, notify = true}) async {
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
@@ -2447,6 +2481,7 @@ class CanvasModel with ChangeNotifier {
       }
     }
     _resetCanvasOffset(displayWidth, displayHeight);
+    clampToViewport();
     final overflow = _x < 0 || y < 0;
     if (_imageOverflow.value != overflow) {
       _imageOverflow.value = overflow;
@@ -2465,7 +2500,15 @@ class CanvasModel with ChangeNotifier {
     _y = (size.height - displayHeight * _scale) / 2;
     if (isMobile) {
       _moveToCenterCursor();
+      _mobilePanAnchor = null;
     }
+  }
+
+  void clampToViewport() {
+    final dx = size.width - getDisplayWidth() * _scale;
+    final dy = size.height - getDisplayHeight() * _scale;
+    _x = _x.clamp(min(0.0, dx), max(0.0, dx));
+    _y = _y.clamp(min(0.0, dy), max(0.0, dy));
   }
 
   tryUpdateScrollStyle(Duration duration, String? style) async {
@@ -2516,6 +2559,7 @@ class CanvasModel with ChangeNotifier {
     _x = x;
     _y = y;
     _scale = scale;
+    _mobilePanAnchor = null;
     notifyListeners();
   }
 
@@ -2571,7 +2615,11 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
-    // On mobile platforms, move the canvas with the cursor.
+    if (isMobile) {
+      _moveMobileMouse(x, y);
+      return;
+    }
+
     final dw = getDisplayWidth() * _scale;
     final dh = getDisplayHeight() * _scale;
     var dxOffset = 0;
@@ -2595,6 +2643,103 @@ class CanvasModel with ChangeNotifier {
     if (dxOffset != 0 || dyOffset != 0) {
       notifyListeners();
     }
+  }
+
+  ({Offset pointer, Offset cursor})? _mobilePanAnchor;
+
+  Timer? _mobileEdgePanTimer;
+  double _mobileEdgePanX = 0;
+  double _mobileEdgePanY = 0;
+  Offset? _mobilePointer;
+
+  void _stopMobileEdgePan() {
+    _mobileEdgePanTimer?.cancel();
+    _mobileEdgePanTimer = null;
+    _mobileEdgePanX = 0;
+    _mobileEdgePanY = 0;
+  }
+
+  void _updateMobileEdgePan() {
+    final pointer = _mobilePointer;
+    if (pointer == null) {
+      _stopMobileEdgePan();
+      return;
+    }
+    final limitX = size.width - getDisplayWidth() * _scale;
+    final limitY = size.height - getDisplayHeight() * _scale;
+    var dx = 0.0;
+    var dy = 0.0;
+    if (limitX < 0) {
+      if (pointer.dx >= size.width - _kMobileEdgeBand && _x > limitX) {
+        dx = -_kMobileEdgePanStep;
+      } else if (pointer.dx <= _kMobileEdgeBand && _x < 0) {
+        dx = _kMobileEdgePanStep;
+      }
+    }
+    if (limitY < 0) {
+      if (pointer.dy >= size.height - _kMobileEdgeBand && _y > limitY) {
+        dy = -_kMobileEdgePanStep;
+      } else if (pointer.dy <= _kMobileEdgeBand && _y < 0) {
+        dy = _kMobileEdgePanStep;
+      }
+    }
+    _mobileEdgePanX = dx;
+    _mobileEdgePanY = dy;
+    if (dx == 0 && dy == 0) {
+      _stopMobileEdgePan();
+    } else {
+      _mobileEdgePanTimer ??= Timer.periodic(const Duration(milliseconds: 16),
+          (_) => _mobileEdgePanTick());
+    }
+  }
+
+  /// While the pointer rests on the screen edge the desktop keeps sliding under
+  /// it, so the canvas can reach its limit without another pointer stroke.
+  void _mobileEdgePanTick() {
+    final anchor = _mobilePanAnchor;
+    if (anchor == null || !size.width.isFinite || size.width <= 0) {
+      _stopMobileEdgePan();
+      return;
+    }
+    final limitX = size.width - getDisplayWidth() * _scale;
+    final limitY = size.height - getDisplayHeight() * _scale;
+    var moved = false;
+    if (_mobileEdgePanX != 0 && limitX < 0) {
+      final next = (_x + _mobileEdgePanX).clamp(limitX, 0.0).toDouble();
+      moved = next != _x;
+      _x = next;
+      if (next == limitX || next == 0) _mobileEdgePanX = 0;
+    }
+    if (_mobileEdgePanY != 0 && limitY < 0) {
+      final next = (_y + _mobileEdgePanY).clamp(limitY, 0.0).toDouble();
+      moved = moved || next != _y;
+      _y = next;
+      if (next == limitY || next == 0) _mobileEdgePanY = 0;
+    }
+    if (!moved) {
+      _stopMobileEdgePan();
+      return;
+    }
+    parent.target?.inputModel.handleMouse(
+        InputModel.getMouseEventMove(), anchor.pointer, moveCanvas: false);
+    notifyListeners();
+    if (_mobileEdgePanX == 0 && _mobileEdgePanY == 0) _stopMobileEdgePan();
+  }
+
+  Offset? get mobileMouseCursor => _mobilePanAnchor?.cursor;
+
+  /// The mouse maps its pointer straight onto the remote cursor, so the cursor
+  /// can rest on any edge or corner of the view. Panning only comes from the
+  /// pointer resting on the edge band, which is what lets the same absolute
+  /// pointer reach the far side of a zoomed desktop.
+  void _moveMobileMouse(double x, double y) {
+    final cursor = Offset(
+      x.clamp(0.0, max(0.0, size.width - 1)),
+      y.clamp(0.0, max(0.0, size.height - 1)),
+    );
+    _mobilePanAnchor = (pointer: cursor, cursor: cursor);
+    _mobilePointer = cursor;
+    _updateMobileEdgePan();
   }
 
   void initializeEdgeScrollFallback(TickerProvider tickerProvider) {
@@ -2724,6 +2869,7 @@ class CanvasModel with ChangeNotifier {
     _x += dx;
     if (isMobile) {
       isMobileCanvasChanged = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2741,6 +2887,7 @@ class CanvasModel with ChangeNotifier {
     _y += dy;
     if (isMobile) {
       isMobileCanvasChanged = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2763,6 +2910,7 @@ class CanvasModel with ChangeNotifier {
     _y = focalPoint.dy - adjust - (focalPoint.dy - _y - adjust) / s * _scale;
     if (isMobile) {
       isMobileCanvasChanged = true;
+      _mobilePanAnchor = null;
     }
     notifyListeners();
   }
@@ -2784,6 +2932,10 @@ class CanvasModel with ChangeNotifier {
     _y = 0;
     _scale = 1.0;
     _locked = false;
+    _bottomBarInset = 0;
+    _mobilePanAnchor = null;
+    _mobilePointer = null;
+    _stopMobileEdgePan();
     _lastViewStyle = ViewStyle.defaultViewStyle();
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileRestoreCanvasOffset?.cancel();
@@ -2836,6 +2988,8 @@ class CanvasModel with ChangeNotifier {
       _x = targetOffset.dx;
       _y = targetOffset.dy;
       _scale = targetScale;
+      if (_mediaData.viewInsets.bottom == 0) clampToViewport();
+      _mobilePanAnchor = null;
       _offsetBeforeMobileSoftKeyboard = null;
       _scaleBeforeMobileSoftKeyboard = null;
       notifyListeners();
@@ -3839,6 +3993,16 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Shift the known remote cursor by a relative movement. The server may not
+  /// echo positions back to the connection that moved the cursor, so the
+  /// overlay keeps its own copy in sync until an authoritative update lands.
+  moveCursorBy(double dx, double dy) {
+    if (_x <= -10000 || _y <= -10000) return;
+    _x += dx;
+    _y += dy;
+    notifyListeners();
+  }
+
   updateDisplayOrigin(double x, double y, {updateCursorPos = true}) {
     _displayOriginX = x;
     _displayOriginY = y;
@@ -4418,6 +4582,7 @@ class FFI {
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();
     inputModel.disposeSideButtonTracking();
+    inputModel.disposeMouseMoveThrottle();
     if (closeSession) {
       await bind.sessionClose(sessionId: sessionId);
     }
